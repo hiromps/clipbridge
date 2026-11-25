@@ -253,6 +253,8 @@ main { width: 100%; max-width: var(--maxw); margin: 0 auto; padding: 0 var(--pad
 .legal-list dt { font-weight: 700; padding-right: 16px; }
 .legal-list dt:first-of-type, .legal-list dt:first-of-type + dd { border-top: 0; padding-top: 0; }
 .legal-list .note { display: inline-block; margin-top: 2px; }
+.legal-list dd ul { margin: 6px 0; padding-left: 1.3em; }
+.legal-list dd li { margin: 2px 0; }
 @media (max-width: 640px) {
   .legal-list { grid-template-columns: minmax(0, 1fr); }
   .legal-list dd { border-top: 0; padding-top: 0; }

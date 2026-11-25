@@ -16,7 +16,13 @@
   </url>
   <url>
     <loc>https://clipbridge-ashen.vercel.app/tokushoho</loc>
-    <lastmod>2026-11-16</lastmod>
+    <lastmod>2026-11-18</lastmod>
+    <changefreq>yearly</changefreq>
+    <priority>0.3</priority>
+  </url>
+  <url>
+    <loc>https://clipbridge-ashen.vercel.app/privacy</loc>
+    <lastmod>2026-11-25</lastmod>
     <changefreq>yearly</changefreq>
     <priority>0.3</priority>
   </url>
