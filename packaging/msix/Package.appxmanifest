@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  ClipBridge の Microsoft Store（MSIX）版の manifest。scripts/build_msix.py が使う。
+  DisplayName は Partner Center で予約したアプリ名と同じにする（「ClipBridge」は取れなかった）。
+  Identity と PublisherDisplayName は Partner Center の「製品 ID の表示」の値（Store ID 9NCKZFP40XGJ、
+  PFN D0EFDED4.ClipBridge-iPhone_rk8cye97qttm6）。Version はビルド時に __version__ から入れる。
+  この PC で試すとき（build_msix.py の dev-cert オプション）は、Publisher だけ開発用の証明書の名前に置き換えてビルドする。
+-->
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:uap10="http://schemas.microsoft.com/appx/manifest/uap/windows10/10"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="uap uap10 desktop rescap">
+
+  <Identity
+    Name="D0EFDED4.ClipBridge-iPhone"
+    Publisher="CN=DA8D0327-55C1-4FCB-B477-DA65BDB5F872"
+    Version="2.7.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>ClipBridge - iPhone クリップボード共有</DisplayName>
+    <PublisherDisplayName>ミノル化学工業株式会社</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <uap10:PackageIntegrity>
+      <uap10:Content Enforcement="on"/>
+    </uap10:PackageIntegrity>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.18362.0" MaxVersionTested="10.0.26200.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="ja-jp"/>
+  </Resources>
+
+  <Applications>
+    <Application Id="ClipBridge"
+      Executable="ClipBridge.exe"
+      EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements
+        DisplayName="ClipBridge - iPhone クリップボード共有"
+        Description="iPhone と Windows のクリップボード共有"
+        BackgroundColor="transparent"
+        Square150x150Logo="Assets\MedTile.png"
+        Square44x44Logo="Assets\AppList.png">
+        <uap:DefaultTile Wide310x150Logo="Assets\WideTile.png" />
+      </uap:VisualElements>
+      <Extensions>
+        <!-- サインイン時の自動起動。引数を渡せないので、ブラウザーを開かない別名の exe を起動する -->
+        <desktop:Extension Category="windows.startupTask" Executable="ClipBridgeAutostart.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask TaskId="ClipBridgeStartup" Enabled="true" DisplayName="ClipBridge" />
+        </desktop:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+</Package>

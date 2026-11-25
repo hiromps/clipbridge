@@ -699,6 +699,8 @@
       text = '新しいバージョンで再起動しています…';
     } else if (updateBusy) {
       text = '更新を取得しています…';
+    } else if (update.method === 'store') {
+      text = update.detail || 'Microsoft Store が自動で更新します';
     } else if (update.error) {
       text = `更新情報を取得できませんでした: ${update.error}`;
       cls = 'msg error';
@@ -719,7 +721,10 @@
     els.updateCheckBtn.disabled = updateBusy || restarting;
     els.updateLink.hidden = !(update.available && !update.can_apply);
     if (update.releases_url) els.updateLink.href = update.releases_url;
-    if (update.method === 'exe') {
+    els.updateCheckBtn.hidden = update.method === 'store';
+    if (update.method === 'store') {
+      els.updateHint.textContent = 'Microsoft Store から入れた版です。新しい版は Store が自動で入れます。';
+    } else if (update.method === 'exe') {
       els.updateHint.textContent = `GitHub Releases から取得し、サイズと SHA-256 を検証してから入れ替えます。保存先: ${status.install_path || ''}`;
     } else if (update.method === 'git') {
       els.updateHint.textContent = 'git pull で更新して再起動します（ローカルに未コミットの変更があると中止します）。';
@@ -821,7 +826,8 @@
       status.pro ? 'ok' : '');
     const update = status.update || {};
     setStat(els.statVersion, els.statVersionSub, update.current || status.version,
-      update.available ? `新しい版 ${update.latest} があります` : (update.checked_at ? '最新です' : '確認中…'),
+      update.method === 'store' ? 'Store が更新します'
+        : update.available ? `新しい版 ${update.latest} があります` : (update.checked_at ? '最新です' : '確認中…'),
       update.available ? 'warn' : '');
   }
 
@@ -846,11 +852,20 @@
     renderQr(status.pair_url);
     renderDevices(status.devices, status.now);
     renderRelay(status);
-    els.startupToggle.checked = status.startup.enabled;
-    els.startupToggle.disabled = !status.startup.supported;
-    els.startupMsg.textContent = status.startup.supported
-      ? (status.startup.enabled ? `登録済み: ${status.startup.path}` : 'スタートアップフォルダーに起動スクリプトを置きます（管理者権限は不要）。')
-      : 'この OS では自動起動の登録に対応していません。';
+    if (status.startup.managed_by === 'windows') {
+      // Store 版: 自動起動は Windows の設定で切り替える。スイッチを押すと設定画面を開く
+      els.startupToggle.checked = status.startup.enabled !== false;
+      els.startupToggle.disabled = false;
+      els.startupMsg.textContent = status.startup.enabled === false
+        ? '自動起動はオフです。スイッチを押すと Windows の設定（アプリ › スタートアップ）を開くので、ClipBridge をオンにしてください。'
+        : 'サインイン時に自動で起動します。止めるときはスイッチを押して、開いた Windows の設定で ClipBridge をオフにしてください。';
+    } else {
+      els.startupToggle.checked = status.startup.enabled;
+      els.startupToggle.disabled = !status.startup.supported;
+      els.startupMsg.textContent = status.startup.supported
+        ? (status.startup.enabled ? `登録済み: ${status.startup.path}` : 'スタートアップフォルダーに起動スクリプトを置きます（管理者権限は不要）。')
+        : 'この OS では自動起動の登録に対応していません。';
+    }
     els.configPath.textContent = status.config_path;
     const backend = status.clipboard_backend === 'windows' ? 'Windows クリップボード' : '仮クリップボード（開発用）';
     els.infoLine.textContent = `${status.app} ${status.version} ・ ${status.pc_name} ・ 127.0.0.1:${status.port} ・ ${backend} ・ iPhone 接続中 ${status.subscribers} 台`;
@@ -943,8 +958,13 @@
     const enabled = els.startupToggle.checked;
     els.startupToggle.disabled = true;
     try {
-      await adminPost('startup', { enabled });
-      toast(enabled ? '自動起動を登録しました' : '自動起動を解除しました');
+      const result = await adminPost('startup', { enabled });
+      if (result && result.opened_settings) {
+        els.startupToggle.checked = !enabled;  // 実際の切り替えは Windows の設定で行う
+        toast('Windows の設定を開きました。ClipBridge のスイッチを切り替えてください');
+      } else {
+        toast(enabled ? '自動起動を登録しました' : '自動起動を解除しました');
+      }
     } catch (error) {
       els.startupToggle.checked = !enabled;
       toast(error.message, 'error');

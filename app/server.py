@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import base64
 import concurrent.futures
+import ctypes
 import hashlib
 import hmac
 import html
@@ -53,15 +54,48 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-__version__ = "2.7.0"
+__version__ = "2.8.0"
 APP_NAME = "ClipBridge"
 FROZEN = bool(getattr(sys, "frozen", False))  # PyInstaller でビルドした exe 版か
 ROOT = Path(__file__).resolve().parent
 BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", ROOT))  # exe 版は同梱ファイルの展開先
 WEB_DIR = BUNDLE_DIR / "web"
-# exe 版の設定は旧版（v1）と同じ %LOCALAPPDATA%\ClipBridge に置き、トークンを引き継ぐ
-DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME if FROZEN else ROOT
+
+
+def current_package_family() -> str | None:
+    """Microsoft Store（MSIX）から入れた版として動いているなら、パッケージファミリー名を返す。"""
+    if sys.platform != "win32":
+        return None
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        length = ctypes.c_uint32(0)
+        # 15700 = APPMODEL_ERROR_NO_PACKAGE（パッケージの外で動いている）、122 = 長さが足りない
+        if kernel32.GetCurrentPackageFamilyName(ctypes.byref(length), None) != 122:
+            return None
+        buffer = ctypes.create_unicode_buffer(length.value)
+        if kernel32.GetCurrentPackageFamilyName(ctypes.byref(length), buffer) != 0:
+            return None
+        return buffer.value or None
+    except (AttributeError, OSError):
+        return None
+
+
+PACKAGE_FAMILY = current_package_family() if FROZEN else None
+PACKAGED = PACKAGE_FAMILY is not None  # Store 版。更新は Store が行い、インストール先は書き込めない
+LEGACY_DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / APP_NAME
+if PACKAGED:
+    # Store 版の AppData への書き込みは Windows がアプリ専用の場所へ振り替えるので、
+    # 最初からパッケージ自身の保存場所（LocalState）を使う
+    DATA_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "Packages" / PACKAGE_FAMILY / "LocalState"
+elif FROZEN:
+    # exe 版の設定は旧版（v1）と同じ %LOCALAPPDATA%\ClipBridge に置き、トークンを引き継ぐ
+    DATA_DIR = LEGACY_DATA_DIR
+else:
+    DATA_DIR = ROOT
 CONFIG_PATH = DATA_DIR / "config.json"
+# Store 版の自動起動用（manifest の startupTask）。ブラウザーを開かずに起動する
+AUTOSTART_EXE_NAME = "ClipBridgeAutostart.exe"
+STARTUP_TASK_ID = "ClipBridgeStartup"
 STATE_PATH = DATA_DIR / "desktop.json"  # インストール先の記録（旧版と共通）
 VERSIONS_DIR = DATA_DIR / "versions"
 HOST = "127.0.0.1"
@@ -1546,6 +1580,45 @@ def set_startup(
     return path
 
 
+def store_startup_enabled(family: str | None = None, task_id: str = STARTUP_TASK_ID) -> bool | None:
+    """Store 版の自動起動（startupTask）が有効か。Windows がまだ記録していなければ None。"""
+    family = family or PACKAGE_FAMILY
+    if sys.platform != "win32" or not family:
+        return None
+    import winreg
+
+    key_path = (
+        r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppModel"
+        rf"\SystemAppData\{family}\{task_id}"
+    )
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path) as key:
+            state, _ = winreg.QueryValueEx(key, "State")
+    except OSError:
+        return None
+    # StartupTaskState: 0 無効 / 1 利用者が無効化 / 2 有効 / 3 ポリシーで無効 / 4 ポリシーで有効
+    return state in (2, 4)
+
+
+def open_startup_settings() -> None:
+    """Windows の設定の「アプリ › スタートアップ」を開く。"""
+    os.startfile("ms-settings:startupapps")  # type: ignore[attr-defined]
+
+
+def migrate_legacy_data(target_dir: Path = DATA_DIR, legacy_dir: Path = LEGACY_DATA_DIR) -> list[str]:
+    """Store 版を初めて起動したとき、直接ダウンロード版の設定と履歴を引き継ぐ（元のファイルは残す）。"""
+    copied: list[str] = []
+    if target_dir.resolve() == legacy_dir.resolve() or (target_dir / "config.json").exists():
+        return copied
+    for name in ("config.json", "history.json"):
+        source = legacy_dir / name
+        if source.is_file():
+            target_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target_dir / name)
+            copied.append(name)
+    return copied
+
+
 # ---------------------------------------------------------------------------
 # 設定
 # ---------------------------------------------------------------------------
@@ -1895,11 +1968,16 @@ class GitUpdater:
 class Updater:
     """更新の確認と適用。exe 版は GitHub Releases、git clone 版は git pull、それ以外は案内のみ。"""
 
-    def __init__(self, app: ClipBridgeApp, *, fetch=fetch_manifest, git: GitUpdater | None = None, frozen: bool = FROZEN) -> None:
+    def __init__(
+        self, app: ClipBridgeApp, *, fetch=fetch_manifest, git: GitUpdater | None = None,
+        frozen: bool = FROZEN, packaged: bool = PACKAGED,
+    ) -> None:
         self.app = app
         self.fetch = fetch
         self.git = git if git is not None else GitUpdater(ROOT)
-        if frozen:
+        if packaged:
+            self.method = "store"  # Microsoft Store が更新する。アプリからは入れ替えない
+        elif frozen:
             self.method = "exe"
         elif self.git.available():
             self.method = "git"
@@ -1924,6 +2002,11 @@ class Updater:
 
     def check(self) -> dict:
         info = {**self.info, "error": None}
+        if self.method == "store":
+            info.update(available=False, detail="Microsoft Store が自動で更新します", checked_at=time.time())
+            with self._lock:
+                self.info = info
+            return info
         try:
             if self.method == "git":
                 result = self.git.check()
@@ -2032,8 +2115,12 @@ class ClipBridgeApp:
         history_path: Path | None = None,
         license_refresher=None,
         license_portal=None,
+        packaged: bool = PACKAGED,
+        startup_state=None,
     ) -> None:
         self.port = port
+        self.packaged = packaged
+        self.startup_state = startup_state or store_startup_enabled
         self.config_path = config_path
         self.config = load_config(config_path)
         self.token: str = self.config["token"]
@@ -2093,7 +2180,7 @@ class ClipBridgeApp:
         self.watch_interval = watch_interval
         self.web_dir = web_dir
         self.restart_command: list[str] | None = None
-        self.updater = updater or Updater(self)
+        self.updater = updater or Updater(self, packaged=packaged)
         self._refresh_from_clipboard(initial=True)
 
     # --- ログ -------------------------------------------------------------
@@ -2768,11 +2855,7 @@ class ClipBridgeApp:
             "serve_result": self.serve_result,
             "devices": self.device_list(),
             "subscribers": self.state.subscriber_count(),
-            "startup": {
-                "supported": startup_path is not None,
-                "enabled": bool(startup_path and startup_path.exists()),
-                "path": str(startup_path) if startup_path else None,
-            },
+            "startup": self.startup_status(startup_path),
             "clipboard_backend": self.clipboard.name,
             "clip": {
                 "kind": snapshot["kind"], "length": snapshot["length"], "updated": snapshot["updated"],
@@ -2789,7 +2872,8 @@ class ClipBridgeApp:
             "config_path": str(self.config_path),
             "update": self.updater.info,
             "frozen": FROZEN,
-            "install_path": str(installed_executable()) if FROZEN else None,
+            "install_path": str(installed_executable()) if FROZEN and not self.packaged else None,
+            "packaged": self.packaged,
             "site_url": SITE_URL,
         }
 
@@ -2823,8 +2907,22 @@ class ClipBridgeApp:
         thread.start()
         return thread
 
-    def start_update_checker(self, delay: float = UPDATE_CHECK_DELAY, interval: float = UPDATE_CHECK_INTERVAL) -> threading.Thread:
+    def startup_status(self, startup_path: Path | None) -> dict:
+        if self.packaged:
+            # Store 版は manifest の startupTask。状態は Windows が持っていて、切り替えも Windows の設定で行う
+            return {"supported": True, "managed_by": "windows", "enabled": self.startup_state(), "path": None}
+        return {
+            "supported": startup_path is not None,
+            "managed_by": "app",
+            "enabled": bool(startup_path and startup_path.exists()),
+            "path": str(startup_path) if startup_path else None,
+        }
+
+    def start_update_checker(self, delay: float = UPDATE_CHECK_DELAY, interval: float = UPDATE_CHECK_INTERVAL) -> threading.Thread | None:
         """起動直後と一定間隔で更新を確認する（結果は画面に表示するだけで、適用は利用者の操作による）。"""
+        if self.updater.method == "store":
+            self.updater.check()  # Store 版は確認しに行かない（表示だけ整える）
+            return None
         return self._start_periodic("update-check", self.updater.check, delay, interval)
 
     def start_license_refresher(self, delay: float = LICENSE_REFRESH_DELAY, interval: float = LICENSE_REFRESH_TICK) -> threading.Thread:
@@ -3450,6 +3548,13 @@ def make_handler(app: ClipBridgeApp):
                 app.rotate_token()
                 return self._json(200, {"ok": True})
             if action == "startup":
+                if app.packaged:
+                    # Store 版の自動起動は Windows の設定（アプリ › スタートアップ）で切り替える
+                    try:
+                        open_startup_settings()
+                    except OSError as exc:
+                        return self._error(500, "open_failed", f"Windows の設定を開けませんでした: {type(exc).__name__}")
+                    return self._json(200, {"ok": True, "opened_settings": True})
                 if app.startup_dir is None:
                     return self._error(400, "unsupported", "自動起動の設定は Windows でのみ使えます")
                 enabled = bool(data.get("enabled"))
@@ -3605,7 +3710,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.wait_pid:
         wait_for_process(args.wait_pid)
 
-    if FROZEN and (args.install or not is_installed_location(Path(sys.executable))):
+    if PACKAGED and Path(sys.executable).name.lower() == AUTOSTART_EXE_NAME.lower():
+        args.no_browser = True  # Windows のスタートアップから起動された
+    if FROZEN and not PACKAGED and (args.install or not is_installed_location(Path(sys.executable))):
         # ZIP から直接起動されたとき、または更新の引き継ぎ: %LOCALAPPDATA% に保存して、保存先から起動し直す
         target = install_for_user()
         if Path(sys.executable).resolve() != target.resolve():
@@ -3627,6 +3734,11 @@ def main(argv: list[str] | None = None) -> int:
             notify(f"{APP_NAME} は既に起動しています: {dashboard}")
         return 0
 
+    if PACKAGED and args.config == CONFIG_PATH:
+        try:
+            migrate_legacy_data()
+        except OSError:
+            pass  # 引き継げなくても、新しく設定すれば使える
     app = ClipBridgeApp(port=args.port, config_path=args.config)
     try:
         server = app.serve()

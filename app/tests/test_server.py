@@ -1856,3 +1856,70 @@ def test_shortcut_text_is_relayed_to_other_pcs(app):
     request(app.base, "/api/clip", method="POST", token=app.token, data="オフ".encode(), headers={"User-Agent": "Shortcuts/1.0"})
     time.sleep(0.3)
     assert app.last_relay is None and len(sent) == 1
+
+
+# --- Microsoft Store 版 ---------------------------------------------------------
+
+
+def store_app(tmp_path, state=True):
+    def no_fetch():
+        raise AssertionError("Store 版は GitHub の更新情報を取りに行かない")
+
+    application = server.ClipBridgeApp(
+        port=0, config_path=tmp_path / "config.json", clipboard=server.MemoryClipboard(),
+        tailscale=FakeTailscale(status=ts_status()), startup_dir=tmp_path / "Startup",
+        packaged=True, startup_state=lambda: state,
+        updater=None,
+    )
+    application.updater.fetch = no_fetch
+    httpd = application.serve()
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    application.base = f"http://127.0.0.1:{application.port}"
+    return application, httpd
+
+
+def test_store_version_leaves_updates_to_the_store(tmp_path):
+    app, httpd = store_app(tmp_path)
+    try:
+        info = app.updater.check()
+        assert info["method"] == "store" and not info["available"] and not info["can_apply"]
+        assert "Store" in info["detail"]
+        assert app.start_update_checker() is None
+        status, _, body = admin(app, "update/apply")
+        assert status != 200  # アプリから入れ替えはしない
+        data = as_json(request(app.base, "/pc/api/status")[2])
+        assert data["packaged"] is True and data["install_path"] is None and data["update"]["method"] == "store"
+    finally:
+        httpd.shutdown()
+
+
+def test_store_version_startup_is_managed_by_windows(tmp_path, monkeypatch):
+    opened = []
+    monkeypatch.setattr(server, "open_startup_settings", lambda: opened.append(True))
+    app, httpd = store_app(tmp_path, state=False)
+    try:
+        startup = as_json(request(app.base, "/pc/api/status")[2])["startup"]
+        assert startup == {"supported": True, "managed_by": "windows", "enabled": False, "path": None}
+        status, _, body = admin(app, "startup", {"enabled": True})
+        assert status == 200 and as_json(body)["opened_settings"] and opened == [True]
+        assert not (tmp_path / "Startup").exists()  # スタートアップフォルダーには書かない
+    finally:
+        httpd.shutdown()
+
+
+def test_migrate_legacy_data_copies_once(tmp_path):
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    (legacy / "config.json").write_text('{"token": "x"}', encoding="utf-8")
+    (legacy / "history.json").write_text("[]", encoding="utf-8")
+    target = tmp_path / "LocalState"
+    assert server.migrate_legacy_data(target, legacy) == ["config.json", "history.json"]
+    assert (target / "config.json").read_text(encoding="utf-8") == '{"token": "x"}'
+    assert (legacy / "config.json").exists()  # 元のファイルは残す
+    (legacy / "config.json").write_text('{"token": "new"}', encoding="utf-8")
+    assert server.migrate_legacy_data(target, legacy) == []  # 2 回目以降は上書きしない
+    assert server.migrate_legacy_data(legacy, legacy) == []
+
+
+def test_not_packaged_when_running_from_source():
+    assert server.PACKAGED is False and server.current_package_family() is None

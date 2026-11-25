@@ -562,6 +562,7 @@ class SetupStripe:
         self.products: set[str] = set()
         self.prices: dict[str, dict] = {}
         self.webhooks: dict[str, dict] = {}
+        self.archived: list[str] = []
         self.created = 0
 
     def get(self, path, params=None):
@@ -583,8 +584,15 @@ class SetupStripe:
             self.products.add(params["id"])
             return {"id": params["id"]}
         if path == "/v1/prices":
-            self.prices[params["lookup_key"]] = {"id": "price_" + params["lookup_key"], "unit_amount": params["unit_amount"], "currency": "jpy", "active": True}
+            if params["lookup_key"] in self.prices:
+                assert params.get("transfer_lookup_key") == "true"  # 既にある lookup_key は移さないと作れない
+            price_id = f"price_{params['lookup_key']}_{params['unit_amount']}"
+            self.prices[params["lookup_key"]] = {"id": price_id, "unit_amount": params["unit_amount"], "currency": "jpy", "active": True}
             return self.prices[params["lookup_key"]]
+        if path.startswith("/v1/prices/"):
+            assert params == {"active": "false"}
+            self.archived.append(path.rsplit("/", 1)[1])
+            return {"id": path.rsplit("/", 1)[1], "active": False}
         if path == "/v1/webhook_endpoints":
             self.created += 1
             endpoint = {"id": f"we_{self.created}", "url": params["url"], "enabled_events": params["enabled_events"]}
@@ -634,8 +642,27 @@ def test_plans_match_the_setup_script():
     setup = load("stripe_setup", ROOT / "scripts" / "stripe_setup.py")
     assert {plan["lookup_key"] for plan in setup.PLANS} == set(service_module.PLANS.values())
     assert {plan["lookup_key"]: (plan["amount"], plan["interval"]) for plan in setup.PLANS} == {
-        "clipbridge_pro_monthly": (480, "month"), "clipbridge_pro_yearly": (4800, "year"),
+        "clipbridge_pro_monthly": (500, "month"), "clipbridge_pro_yearly": (5000, "year"),
     }
     assert set(setup.WEBHOOK_EVENTS) == {
         "checkout.session.completed", "customer.subscription.updated", "customer.subscription.deleted", "charge.refunded",
     }
+
+
+def test_setup_moves_lookup_key_when_the_price_changes(monkeypatch, capsys):
+    setup = load("stripe_setup", ROOT / "scripts" / "stripe_setup.py")
+    stripe = SetupStripe()
+    stripe.products.add(setup.PRODUCT_ID)
+    stripe.prices = {
+        "clipbridge_pro_monthly": {"id": "price_old_month", "unit_amount": 480, "currency": "jpy", "active": True},
+        "clipbridge_pro_yearly": {"id": "price_old_year", "unit_amount": 4800, "currency": "jpy", "active": True},
+    }
+    monkeypatch.setattr(setup, "StripeClient", lambda key: stripe)
+    monkeypatch.setenv("STRIPE_SECRET_KEY", "sk_test_x")
+    assert setup.main(["--yes"]) == 0
+    assert stripe.prices["clipbridge_pro_monthly"]["unit_amount"] == 500
+    assert stripe.prices["clipbridge_pro_yearly"]["unit_amount"] == 5000
+    assert sorted(stripe.archived) == ["price_old_month", "price_old_year"]  # 古い価格は新規購入に出さない
+    assert "480 円から 500 円に変えました" in capsys.readouterr().out
+    # もう一度実行しても何も作らない
+    assert setup.main(["--yes"]) == 0 and len(stripe.archived) == 2

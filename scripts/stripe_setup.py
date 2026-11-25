@@ -9,7 +9,9 @@
 
 作るもの:
     商品    ClipBridge Pro（ID: clipbridge_pro）
-    価格    月額 480 円（lookup_key: clipbridge_pro_monthly）/ 年額 4,800 円（clipbridge_pro_yearly）、税込
+    価格    月額 500 円（lookup_key: clipbridge_pro_monthly）/ 年額 5,000 円（clipbridge_pro_yearly）、税込
+            金額を変えたときは新しい価格を作って lookup_key を移し、古い価格はアーカイブする
+            （契約中の人は古い価格のまま。新しく買う人から新しい金額になる）
     webhook <サイト>/api/stripe/webhook（必要なイベントだけ）
 
 無料トライアル（14 日）は価格ではなく、購入時（licensing/service.py の checkout_url）に付ける。
@@ -32,8 +34,8 @@ from licensing.stripe import StripeClient, StripeError  # noqa: E402
 PRODUCT_ID = "clipbridge_pro"
 PRODUCT_NAME = "ClipBridge Pro"
 PLANS = [
-    {"lookup_key": "clipbridge_pro_monthly", "amount": 480, "interval": "month", "nickname": "月額"},
-    {"lookup_key": "clipbridge_pro_yearly", "amount": 4800, "interval": "year", "nickname": "年額"},
+    {"lookup_key": "clipbridge_pro_monthly", "amount": 500, "interval": "month", "nickname": "月額"},
+    {"lookup_key": "clipbridge_pro_yearly", "amount": 5000, "interval": "year", "nickname": "年額"},
 ]
 WEBHOOK_EVENTS = [
     "checkout.session.completed",
@@ -61,16 +63,22 @@ def ensure_product(stripe: StripeClient) -> str:
 
 def ensure_price(stripe: StripeClient, plan: dict) -> str:
     found = stripe.get("/v1/prices", {"lookup_keys": [plan["lookup_key"]], "limit": 1}).get("data") or []
-    if found:
-        price = found[0]
-        same = price.get("unit_amount") == plan["amount"] and price.get("currency") == "jpy" and price.get("active")
-        return "既にあります" if same else f"既にありますが内容が違います（{price.get('unit_amount')} {price.get('currency')}）。ダッシュボードで確認してください"
+    previous = found[0] if found else None
+    if previous:
+        same = previous.get("unit_amount") == plan["amount"] and previous.get("currency") == "jpy" and previous.get("active")
+        if same:
+            return "既にあります"
+    # Stripe の価格は金額を変えられないので、新しい価格を作って lookup_key を移す
     stripe.post("/v1/prices", {
         "product": PRODUCT_ID, "currency": "jpy", "unit_amount": plan["amount"],
-        "recurring": {"interval": plan["interval"]}, "lookup_key": plan["lookup_key"],
+        "recurring": {"interval": plan["interval"]}, "lookup_key": plan["lookup_key"], "transfer_lookup_key": "true",
         "nickname": plan["nickname"], "tax_behavior": "inclusive", "metadata": {"product": "clipbridge"},
     })
-    return "作成しました"
+    if not previous:
+        return "作成しました"
+    if previous.get("active"):
+        stripe.post(f"/v1/prices/{previous['id']}", {"active": "false"})  # 新しく買う画面に出さない。契約中の人には影響しない
+    return f"{previous.get('unit_amount')} 円から {plan['amount']} 円に変えました（契約中の人は {previous.get('unit_amount')} 円のまま）"
 
 
 def rotate_webhook(stripe: StripeClient, url: str, save) -> str | None:
@@ -147,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     name = (account.get("settings") or {}).get("dashboard", {}).get("display_name") or account.get("id")
     print(f"アカウント: {name}（{account.get('id')}、{'本番' if live else 'テスト'}モード）")
-    print(f"作るもの: 商品 {PRODUCT_NAME} / 月額 480 円・年額 4,800 円 / webhook {webhook_url}")
+    print(f"作るもの: 商品 {PRODUCT_NAME} / 月額 500 円・年額 5,000 円 / webhook {webhook_url}")
     if args.vercel:
         print("Vercel（Production）: このシークレットキーを STRIPE_SECRET_KEY に、webhook を作り直して署名シークレットを STRIPE_WEBHOOK_SECRET に登録します。")
     if not args.yes and input("このアカウントに作成しますか？ (yes/no): ").strip().lower() != "yes":
