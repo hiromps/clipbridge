@@ -1,6 +1,14 @@
 /* ClipBridge 共通スタイル（iPhone 画面 / PC 画面）
    - モバイルファースト。間隔は --gap / --pad を画面幅に応じて伸縮させる
    - 320px（iPhone SE 1st）〜デスクトップまで横スクロールなしで収まることを前提にする */
+#scanVideo {
+  width: min(100%, 45vh);
+  aspect-ratio: 1;
+  object-fit: cover;
+  margin-inline: auto;
+  background: #111;
+  border-radius: 12px;
+}
 :root {
   color-scheme: light dark;
   --bg: #f4f6fa;

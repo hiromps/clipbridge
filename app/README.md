@@ -61,7 +61,7 @@ iPhone 側は URL（ホーム画面のアイコン）を 1 つのまま、画面
 
 1. 2 台目以降の PC でも ClipBridge を起動しておく（同じ Tailscale アカウント）
 2. iPhone の ClipBridge で、上部の PC 名 →「＋ PC を追加」。同じ tailnet で ClipBridge が動いている PC が一覧に出ます
-3. 追加したい PC を選び、その PC のセットアップ画面に表示されている 6 桁コードを入力する
+3. 「カメラで QR コードを読み取る」を押してカメラを許可し、追加する PC の QR コードを読み取る。PC 名と URL を確認して「追加して切り替える」を押す。カメラが使えない場合は、一覧から PC を選んで 6 桁のコードを入力する
 
 - 一覧に出ない PC は「URL で追加」から、その PC の「iPhone で開く URL」を入力して追加できます
 - 切り替えると、表示される PC のクリップボードと「PC へ送る」の送信先がその PC に変わります
@@ -169,7 +169,7 @@ app/
 │   ├── pc.html, pc.js        PC 用セットアップ画面
 │   ├── style.css, icon-*.png
 │   ├── img/*.webp            説明用の図解（Codex CLI の画像生成で作成、WebP 幅 1200px）
-│   └── vendor/qrcode.js      QR 生成（qrcode-generator, MIT）
+│   └── vendor/qrcode.js      QR 生成（qrcode-generator, MIT）・読み取り（jsQR 1.4.0, Apache-2.0）
 ├── tests/test_server.py  結合テスト（pytest）
 └── tools/make_icons.py   アイコン生成（開発用、Pillow）
 ```

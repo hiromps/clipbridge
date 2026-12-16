@@ -246,6 +246,8 @@ def test_static_files_and_apple_touch_icon_aliases(app):
     for path in ("/style.css", "/app.js", "/pc.js", "/nav.js", "/vendor/qrcode.js", "/icon-180.png", "/icon-512.png"):
         status, _, body = request(app.base, path)
         assert status == 200 and body, path
+        if path == "/vendor/qrcode.js":
+            assert b"jsQR" in body and b"qrcode" in body
     for path in ("/apple-touch-icon.png", "/apple-touch-icon-120x120-precomposed.png"):
         status, headers, _ = request(app.base, path)
         assert status == 200 and headers["Content-Type"] == "image/png", path

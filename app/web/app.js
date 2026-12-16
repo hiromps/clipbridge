@@ -207,6 +207,7 @@
   }
 
   function showPair(message, isError = true) {
+    stopScan();
     disconnect();
     closeMenu();
     els.mainView.hidden = true;
@@ -223,6 +224,7 @@
   }
 
   function showMain() {
+    stopScan();
     els.pairView.hidden = true;
     els.addView.hidden = true;
     els.onboardView.hidden = true;
@@ -461,6 +463,7 @@
   }
 
   function leaveAdd() {
+    stopScan();
     els.addView.hidden = true;
     if (active) { showMain(); refresh(); } else showPair('');
   }
@@ -524,15 +527,107 @@
     }
   }
 
-  function selectTarget(origin, name) {
+  const video = $('scanVideo');
+  let scan = null;
+
+  function stopScan(message = '') {
+    if (scan) clearTimeout(scan.timer);
+    scan = null;
+    video.srcObject?.getTracks().forEach((track) => track.stop());
+    video.srcObject = null;
+    video.hidden = true;
+    $('scanBtn').hidden = false;
+    $('scanStop').hidden = true;
+    $('scanMsg').textContent = message;
+  }
+
+  function readPairUrl(text) {
+    let url;
+    try { url = new URL(text); } catch { return null; }
+    // 追加後はライセンスも共有するため、同じ tailnet のペアリング URL に限定。
+    const suffix = location.hostname.split('.').slice(1).join('.');
+    const parts = url.hostname.split('.');
+    if (url.protocol !== 'https:' || url.username || url.password || url.hash ||
+        url.pathname !== '/' || !/^\?code=\d{6}$/.test(url.search) ||
+        !['', '8443', '8444', '8445'].includes(url.port) ||
+        !suffix.endsWith('.ts.net') || parts.slice(1).join('.') !== suffix) return null;
+    return url;
+  }
+
+  $('scanBtn').addEventListener('click', async () => {
+    if (scan || els.addButton.disabled) return;
+    if (!navigator.mediaDevices?.getUserMedia || !window.jsQR) {
+      stopScan('カメラを利用できません。ページを再読み込みするか、一覧から PC を選んでください。');
+      return;
+    }
+    const session = {};
+    scan = session;
+    els.addForm.hidden = true;
+    addTarget = null;
+    $('scanBtn').hidden = true;
+    $('scanStop').hidden = false;
+    $('scanMsg').textContent = 'カメラを起動しています…';
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' } });
+      if (scan !== session) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      video.srcObject = stream;
+      video.hidden = false;
+      await video.play();
+      if (scan !== session) return;
+      $('scanMsg').textContent = 'PC の QR コード全体を映してください。';
+      const canvas = document.createElement('canvas');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      function frame() {
+        if (scan !== session) return;
+        try {
+          if (!stream.active) throw new Error();
+          if (video.readyState >= 2 && video.videoWidth && video.videoHeight) {
+            const size = Math.min(video.videoWidth, video.videoHeight);
+            const width = Math.min(720, size);
+            if (canvas.width !== width || canvas.height !== width) canvas.width = canvas.height = width;
+            ctx.drawImage(video, (video.videoWidth - size) / 2, (video.videoHeight - size) / 2, size, size, 0, 0, width, width);
+            const qr = window.jsQR(ctx.getImageData(0, 0, width, width).data, width, width);
+            if (qr) {
+              const url = readPairUrl(qr.data);
+              if (url) {
+                selectTarget(url.origin, null, url.searchParams.get('code'));
+                return;
+              }
+              $('scanMsg').textContent = '同じ Tailscale ネットワークにある PC の ClipBridge 用 QR コードを映してください。';
+            }
+          }
+          session.timer = setTimeout(frame, 180);
+        } catch {
+          stopScan('読み取りが中断されました。もう一度お試しください。');
+        }
+      }
+      frame();
+    } catch (error) {
+      if (scan === session) stopScan(error.name === 'NotAllowedError'
+        ? 'カメラの使用を許可するか、一覧から PC を選んでください。'
+        : 'カメラを起動できません。ほかのアプリで使用中か確認してください。');
+    }
+  });
+  $('scanStop').addEventListener('click', () => stopScan());
+  window.addEventListener('pagehide', () => stopScan());
+  document.addEventListener('visibilitychange', () => { if (document.hidden) stopScan(); });
+
+  function selectTarget(origin, name, code = '') {
+    if (els.addButton.disabled) return;
+    stopScan();
     addTarget = { origin, name: name || hostLabel(origin) };
     els.addTargetName.textContent = `${addTarget.name}（${new URL(origin).host}）`;
     els.addForm.hidden = false;
-    els.addCodeInput.value = '';
+    els.addCodeInput.value = code;
     els.addMsg.textContent = '';
     els.addMsg.className = 'msg';
     els.addForm.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    setTimeout(() => els.addCodeInput.focus({ preventScroll: true }), 300);
+    if (!code) setTimeout(() => {
+      if (!els.addForm.hidden && !els.addView.hidden) els.addCodeInput.focus({ preventScroll: true });
+    }, 300);
   }
 
   els.peersRefreshBtn.addEventListener('click', () => loadPeers(true));
@@ -560,7 +655,7 @@
 
   els.addForm.addEventListener('submit', async (event) => {
     event.preventDefault();
-    if (!addTarget) return;
+    if (!addTarget || els.addButton.disabled) return;
     const code = els.addCodeInput.value;
     if (code.length !== 6) { els.addMsg.textContent = '6 桁の数字を入力してください。'; els.addMsg.className = 'msg error'; return; }
     els.addButton.disabled = true;
@@ -1381,6 +1476,7 @@
   }
 
   function showOnboarding(force = false) {
+    stopScan();
     if (!active) return;
     if (!force && storage.get(onboardedKey(active.origin))) return;
     onboardPc = active;

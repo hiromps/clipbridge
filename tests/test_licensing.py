@@ -237,7 +237,7 @@ def test_checkout_creates_a_trial_subscription_session(env):
 
 def test_claim_and_webhook_create_one_license_in_either_order(env):
     claimed = env.claim(SESSION_ID)
-    info = app_server.parse_license(claimed["key"], PUBLIC)
+    info = app_server.parse_license(claimed["key"], PUBLIC, now=NOW)
     assert info["valid"] and info["email"] == "buyer@example.com" and info["name"] == "山田 太郎" and claimed["status"] == "trialing"
     assert claimed["expires"] == dt.datetime.fromtimestamp(NOW + 15 * DAY, dt.timezone.utc).date().isoformat()
     assert event(env, "evt_1", "checkout.session.completed", checkout_session()) == "license"
@@ -507,13 +507,13 @@ def test_http_purchase_flow(http, env):
     page = body.decode()
     assert status == 200 and headers["Cache-Control"] == "no-store" and headers["X-Robots-Tag"] == "noindex"
     key = page.split('<textarea id="key" readonly spellcheck="false">')[1].split("</textarea>")[0]
-    assert app_server.parse_license(key, PUBLIC)["valid"] and "無料トライアル中" in page
+    assert app_server.parse_license(key, PUBLIC, now=NOW)["valid"] and "無料トライアル中" in page
     assert f'href="http://127.0.0.1:8787/pc#license={key}"' in page  # この PC の ClipBridge に適用するボタン
     assert http("/api/license/claim?session_id=<script>")[0] == 400 and http("/api/license/claim", method="POST", data=b"")[0] == 405
 
     json_headers = {"Content-Type": "application/json"}
     status, _, body = http("/api/license/refresh", method="POST", data=json.dumps({"key": key}).encode(), headers=json_headers)
-    assert status == 200 and app_server.parse_license(json.loads(body)["key"], PUBLIC)["valid"]
+    assert status == 200 and app_server.parse_license(json.loads(body)["key"], PUBLIC, now=NOW)["valid"]
     status, _, body = http("/api/license/portal", method="POST", data=json.dumps({"key": key}).encode(), headers=json_headers)
     assert status == 200 and json.loads(body)["url"].startswith("https://billing.stripe.com/")
     assert http("/api/license/refresh", method="POST", data=b"{", headers=json_headers)[0] == 400
@@ -533,7 +533,7 @@ def test_http_refresh_answers_in_the_shape_the_app_expects(http, env):
         return __import__("io").BytesIO(body)
 
     renewed = app_server.fetch_license_refresh(key, "cd" * 16, "PC", opener=opener)
-    assert app_server.parse_license(renewed, PUBLIC)["valid"]
+    assert app_server.parse_license(renewed, PUBLIC, now=NOW)["valid"]
     env.store.revoke_customer("cus_1", dt.datetime.fromtimestamp(NOW, dt.timezone.utc))
     with pytest.raises(app_server.LicenseRefused) as refused:
         app_server.fetch_license_refresh(key, "cd" * 16, "PC", opener=opener)

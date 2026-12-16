@@ -253,11 +253,17 @@
     <section id="addView" class="view" hidden>
       <div class="intro">
         <h1>PC を追加</h1>
-        <p class="lead">同じ Tailscale ネットワークで ClipBridge が動いている PC を探します。追加したい PC の画面に表示されている<strong>6 桁のコード</strong>を入力してください。</p>
+        <p class="lead">追加する PC の ClipBridge 画面で QR コードを表示してください。</p>
       </div>
+      <section class="card">
+        <button id="scanBtn" class="btn primary big block" type="button">カメラで QR コードを読み取る</button>
+        <video id="scanVideo" muted playsinline hidden aria-label="QR コード読み取り用カメラ"></video>
+        <p id="scanMsg" class="msg" role="status"></p>
+        <button id="scanStop" class="btn block" type="button" hidden>カメラを閉じる</button>
+      </section>
       <section class="card" aria-labelledby="peersTitle">
         <div class="card-head">
-          <h2 id="peersTitle">見つかった PC</h2>
+          <h2 id="peersTitle">一覧から選んで 6 桁で接続</h2>
           <button id="peersRefreshBtn" class="link" type="button">再検索</button>
         </div>
         <ul id="peerList" class="pc-list plain"></ul>
@@ -282,6 +288,7 @@
 
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
   <script src="/nav.js"></script>
+  <script defer src="/vendor/qrcode.js"></script>
   <script src="/app.js"></script>
 </body>
 </html>

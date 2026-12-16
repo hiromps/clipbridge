@@ -12,6 +12,7 @@ FILES = [
     "server.py", "ClipBridge.bat", "README.md", "WINDOWS-README.txt", "requirements-dev.txt",
     "web/index.html", "web/app.js", "web/pc.html", "web/pc.js", "web/nav.js", "web/style.css",
     "web/sw.js", "web/icon-180.png", "web/icon-512.png", "web/vendor/qrcode.js", "web/vendor/LICENSE-qrcode-generator.txt",
+    "web/vendor/LICENSE-jsQR.txt",
     "tests/test_server.py", "tools/make_icons.py",
 ]
 # 説明用の図解（web/img/）は増減するので、フォルダーの中身をそのまま入れる
