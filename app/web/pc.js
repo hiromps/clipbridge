@@ -6,7 +6,6 @@
   const els = {
     serverPill: $('serverPill'),
     checks: $('checks'),
-    serveBtn: $('serveBtn'),
     recheckBtn: $('recheckBtn'),
     serveMsg: $('serveMsg'),
     qr: $('qr'),
@@ -520,6 +519,8 @@
     els.historyBody.hidden = !pro;
     if (!pro) { els.historyCount.textContent = ''; return; }
     els.historyToggle.checked = !!(status.history && status.history.enabled);
+    const days = $('historyDays');
+    if (!days.disabled && document.activeElement !== days) days.value = String(status.history?.days || 0);
     if (status.history && status.history.total !== undefined) {
       const shown = els.historyList.querySelectorAll('.history-item').length;
       if (status.history.total !== shown && !els.historySearch.value) loadHistory();
@@ -533,6 +534,26 @@
   els.historyToggle.addEventListener('change', async () => {
     try { await adminPost('history/settings', { enabled: els.historyToggle.checked }); toast(els.historyToggle.checked ? '履歴を記録します' : '履歴の記録を止めました'); }
     catch (error) { els.historyToggle.checked = !els.historyToggle.checked; toast(error.message, 'error'); }
+  });
+  $('historyDays').addEventListener('change', async (event) => {
+    const select = event.target;
+    const days = Number(select.value);
+    const previous = String(lastStatus?.history?.days || 0);
+    if (days && !window.confirm(`${days} 日以上前のピン留めしていない履歴を今すぐ削除し、今後も自動削除しますか？`)) {
+      select.value = previous;
+      return;
+    }
+    select.disabled = true;
+    try {
+      await adminPost('history/settings', { days });
+      loadHistory(true);
+      toast('履歴の保存期間を変更しました');
+    } catch (error) {
+      select.value = previous;
+      toast(error.message, 'error');
+    } finally {
+      select.disabled = false;
+    }
   });
   els.historyClearBtn.addEventListener('click', async () => {
     if (!window.confirm('ピン留め以外の履歴をすべて消去します。よろしいですか？')) return;
@@ -644,7 +665,6 @@
       li.append(icon, body);
       els.checks.appendChild(li);
     }
-    els.serveBtn.hidden = !(tailscale.serve_state === 'free' && tailscale.backend_state === 'Running');
   }
 
   function renderQr(pairUrl) {
@@ -678,7 +698,7 @@
       row.className = 'device';
       const who = document.createElement('span');
       who.className = 'who';
-      who.textContent = `✅ ${device.name} が接続しました`;
+      who.textContent = device.id ? `${device.name} ・ ${device.id.slice(-6)}` : `${device.name}（旧版の共有接続）`;
       const detail = document.createElement('span');
       detail.className = 'detail';
       detail.textContent = [device.user, device.ip].filter(Boolean).join(' ・ ');
@@ -686,6 +706,25 @@
       when.className = 'when';
       when.textContent = relativeTime(device.last_seen, now);
       row.append(who, detail, when);
+      if (device.id) {
+        const revoke = document.createElement('button');
+        revoke.type = 'button';
+        revoke.className = 'btn danger';
+        revoke.textContent = '接続を解除';
+        revoke.addEventListener('click', async () => {
+          if (!window.confirm(`${who.textContent}（${device.ip}）の接続を解除しますか？`)) return;
+          revoke.disabled = true;
+          try {
+            await adminPost('device/revoke', { id: device.id });
+            row.remove();
+            toast('接続を解除しました');
+          } catch (error) {
+            revoke.disabled = false;
+            toast(error.message, 'error');
+          }
+        });
+        row.append(revoke);
+      }
       els.devices.appendChild(row);
     }
   }
@@ -869,9 +908,11 @@
     els.configPath.textContent = status.config_path;
     const backend = status.clipboard_backend === 'windows' ? 'Windows クリップボード' : '仮クリップボード（開発用）';
     els.infoLine.textContent = `${status.app} ${status.version} ・ ${status.pc_name} ・ 127.0.0.1:${status.port} ・ ${backend} ・ iPhone 接続中 ${status.subscribers} 台`;
-    if (status.serve_result && !status.serve_result.ok && !els.serveMsg.textContent) {
-      els.serveMsg.textContent = status.serve_result.message;
-      els.serveMsg.className = 'msg error';
+    if (!els.recheckBtn.disabled) {
+      const failure = !status.tailscale.ready && status.serve_result && !status.serve_result.ok;
+      const message = failure ? status.serve_result.message : '';
+      if (els.serveMsg.textContent !== message) els.serveMsg.textContent = message;
+      els.serveMsg.className = failure ? 'msg error' : 'msg';
     }
   }
 
@@ -891,9 +932,9 @@
     }
   }
 
-  els.serveBtn.addEventListener('click', async () => {
-    els.serveBtn.disabled = true;
-    els.serveMsg.textContent = 'Tailscale Serve を設定しています…';
+  els.recheckBtn.addEventListener('click', async () => {
+    els.recheckBtn.disabled = true;
+    els.serveMsg.textContent = 'Tailscale の接続を確認しています…';
     els.serveMsg.className = 'msg';
     try {
       const result = await adminPost('serve');
@@ -903,16 +944,9 @@
       els.serveMsg.textContent = error.message;
       els.serveMsg.className = 'msg error';
     } finally {
-      els.serveBtn.disabled = false;
+      els.recheckBtn.disabled = false;
       poll();
     }
-  });
-
-  els.recheckBtn.addEventListener('click', async () => {
-    els.serveMsg.textContent = '';
-    els.serveMsg.className = 'msg';
-    try { await adminPost('serve'); } catch { /* 結果は poll で表示 */ }
-    poll();
   });
 
   els.newCodeBtn.addEventListener('click', async () => {

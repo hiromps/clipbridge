@@ -1,6 +1,8 @@
 # ローカルの設定（接続トークンを含む。共有しない）
 app/config.json
 app/config.json.tmp
+app/config.serve.json
+app/config.serve.json.tmp
 config.json
 
 # ビルド・キャッシュ
@@ -25,3 +27,6 @@ node_modules/
 app/history.json
 app/history.json.tmp
 app/history/
+
+# ローカルの MCP 設定（Stripe のキーは環境変数 CLIPBRIDGE_STRIPE_KEY から読む）
+.mcp.json

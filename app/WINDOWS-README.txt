@@ -7,7 +7,7 @@ Windows 10 / 11（64 ビット）向けです。Python のインストールは�
    初回はアプリが %LOCALAPPDATA%\ClipBridge に保存され、デスクトップとスタートメニューに
    「ClipBridge」のショートカットができます。次回からはそのショートカットから開けます。
 2. ブラウザーに「PC セットアップ画面」が開きます（http://127.0.0.1:8787/pc）。
-   Tailscale の状態が自動で確認され、HTTPS 公開（Tailscale Serve）も自動で設定されます。
+   ClipBridge が Tailscale Serve を自動で設定します。QR コードが表示されるまで待ってください。
    赤い項目があれば画面の案内に従ってください（Tailscale のインストールとログイン、
    Tailscale 管理画面での MagicDNS と HTTPS 証明書の有効化）。
 3. iPhone に Tailscale アプリを入れ、PC と同じアカウントでログインして接続をオンにします。
@@ -66,7 +66,8 @@ iPhone 側は PC 画面の QR コードでもう一度接続してください�
 ■ アンインストール
 PC 画面で自動起動をオフにして「サーバーを停止する」を押し、デスクトップとスタートメニューの
 ショートカットと %LOCALAPPDATA%\ClipBridge フォルダーを削除します。
-Tailscale の公開設定を外す場合: tailscale serve --https=443 off
+Tailscale の公開設定を外す場合は tailscale serve status で ClipBridge の HTTPS ポートを確認します。
+443 を使っていた場合は tailscale serve --https=443 --set-path=/ off を実行します。
 
 ■ 注意
 テキストと画像に対応しています。画像以外のファイルの転送、常時のバックグラウンド同期には対応していません。

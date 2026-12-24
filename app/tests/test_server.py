@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import http.client
 import importlib.util
 import io
 import json
+import socket
 import subprocess
 import sys
 import threading
@@ -61,7 +63,10 @@ class FakeTailscale:
 
     def serve_https(self, https_port, local_port):
         self.calls.append((https_port, local_port))
-        self._serve = serve_cfg(https_port, local_port)
+        new = serve_cfg(https_port, local_port)
+        self._serve.setdefault("TCP", {}).update(new["TCP"])
+        for host, web in new["Web"].items():
+            self._serve.setdefault("Web", {}).setdefault(host, {"Handlers": {}})["Handlers"].update(web["Handlers"])
         return True, "ok"
 
 
@@ -144,7 +149,7 @@ def test_pair_with_code_returns_token_and_rotates_code(app):
     status, _, body = request(app.base, "/api/pair", method="POST", json_body={"code": code})
     assert status == 200
     data = as_json(body)
-    assert data["token"] == app.token and data["pc_name"] == app.pc_name
+    assert data["token"] != app.token and app.token_matches(data["token"]) and data["pc_name"] == app.pc_name
     assert app.pairing.info()["code"] != code  # 使い捨て
     # 同じコードはもう使えない
     assert request(app.base, "/api/pair", method="POST", json_body={"code": code})[0] == 401
@@ -169,7 +174,8 @@ def test_pair_rejects_malformed_codes(app):
 def test_pair_link_redirects_to_token_url(app):
     code = app.pairing.info()["code"]
     status, headers, _ = request(app.base, f"/?code={code}")
-    assert status == 302 and headers["Location"] == f"/?t={app.token}"
+    assert status == 302 and headers["Location"].startswith("/?t=dev_")
+    assert app.token_matches(headers["Location"].split("=", 1)[1])
     status, headers, _ = request(app.base, "/?code=999999")
     assert status == 302 and headers["Location"] == "/?pair=invalid"
 
@@ -183,7 +189,7 @@ def test_index_embeds_manifest_with_token_and_manifest_start_url(app):
     assert status == 302 and headers["Location"] == "/?pair=invalid"
 
     status, _, body = request(app.base, f"/manifest.webmanifest?t={app.token}")
-    assert status == 200 and as_json(body)["start_url"] == f"/?t={app.token}"
+    assert status == 200 and as_json(body)["start_url"] == f"/#launch={app.token}"
     status, _, body = request(app.base, "/manifest.webmanifest?t=bad")
     assert status == 200 and as_json(body)["start_url"] == "/"
     # プロキシ経由（iPhone）からトークン無しで開いた場合は素の manifest
@@ -394,6 +400,114 @@ def test_serve_setup_via_dashboard(app):
     assert payload["public_url"] == f"https://{DNS}/"
     assert payload["pair_url"] == f"https://{DNS}/?code={payload['pair_code']}"
     assert payload["tailscale"]["ready"] is True
+
+
+def test_serve_tries_next_port_and_keeps_it_when_443_returns(app, monkeypatch):
+    fake = app.fake_tailscale
+    serve = fake.serve_https
+
+    def reject_first_port(https_port, local_port):
+        if https_port == 443:
+            fake.calls.append((https_port, local_port))
+            return False, "bind: address already in use"
+        return serve(https_port, local_port)
+
+    monkeypatch.setattr(fake, "serve_https", reject_first_port)
+    assert app.ensure_serve()["ok"] is True
+    assert fake.calls == [(443, app.port), (8443, app.port)]
+    assert app.tailscale_summary()["public_url"] == f"https://{DNS}:8443/"
+    assert app.ensure_serve()["ok"] is True
+    assert len(fake.calls) == 2
+
+
+def test_serve_monitor_repairs_after_tailscale_and_route_return(app, monkeypatch):
+    fake = app.fake_tailscale
+    fake._status = ts_status(backend="Stopped")
+    assert app.ensure_serve()["ok"] is False
+    assert not fake.calls
+
+    fake._status = ts_status()
+    fake._serve = serve_cfg(443, 3000)
+    fake._serve["AllowFunnel"] = {f"{DNS}:8443": True}
+    initial = threading.Event()
+    recovered = threading.Event()
+    serve = fake.serve_https
+
+    def observe(port, target):
+        result = serve(port, target)
+        if len(fake.calls) == 1:
+            initial.set()
+        elif len(fake.calls) == 2:
+            recovered.set()
+        return result
+
+    monkeypatch.setattr(fake, "serve_https", observe)
+    monitor = app.start_serve_monitor(interval=0.05)
+    try:
+        assert initial.wait(2)
+        assert fake.calls == [(8444, app.port)]
+        fake._serve["TCP"].pop("8444")
+        fake._serve["Web"].pop(f"{DNS}:8444")
+        assert recovered.wait(2)
+        assert fake.calls == [(8444, app.port), (8444, app.port)]
+        assert fake._serve["Web"][f"{DNS}:443"] == serve_cfg(443, 3000)["Web"][f"{DNS}:443"]
+        assert fake._serve["AllowFunnel"] == {f"{DNS}:8443": True}
+    finally:
+        app.stopping = True
+        monitor.join(2)
+
+
+def test_serve_retargets_recorded_port_after_local_port_changes(app):
+    assert app.ensure_serve()["ok"] is True
+    fake = app.fake_tailscale
+    restarted = server.ClipBridgeApp(
+        port=0, config_path=app.config_path, clipboard=server.MemoryClipboard(), tailscale=fake,
+    )
+    listener = restarted.serve()
+    try:
+        assert restarted.port != app.port
+        assert restarted.ensure_serve()["ok"] is True
+        assert fake.calls == [(443, app.port), (443, restarted.port)]
+        assert restarted.tailscale_summary()["public_url"] == f"https://{DNS}/"
+    finally:
+        listener.server_close()
+
+
+def test_serve_does_not_write_when_config_is_unknown(app):
+    app.fake_tailscale._serve = None
+    assert app.ensure_serve()["ok"] is False
+    assert not app.fake_tailscale.calls
+    assert app.tailscale_summary()["public_url"] is None
+
+
+def test_local_port_fallback_binds_an_alternative(tmp_path):
+    app = server.ClipBridgeApp(port=0, config_path=tmp_path / "config.json", clipboard=server.MemoryClipboard())
+    with socket.socket() as occupied:
+        occupied.bind((server.HOST, 0))
+        occupied.listen()
+        preferred = occupied.getsockname()[1]
+        listener = server.bind_local_server(app, (preferred, 0))
+        try:
+            assert listener.server_address == (server.HOST, app.port)
+            assert app.port not in (preferred, 0)
+        finally:
+            listener.server_close()
+
+
+def test_connection_proof_uses_only_the_challenge_and_current_token(app):
+    origin = f"https://{DNS}:8443"
+    assert app.ensure_serve()["ok"] is True
+    nonce = "a7" * 16
+    status, headers, body = request(app.base, f"/api/health?nonce={nonce}", headers={"Origin": origin})
+    assert status == 200 and headers["Access-Control-Allow-Origin"] == origin
+    assert headers["X-ClipBridge-App"] == "ClipBridge"
+    expected = hmac.digest(app.token.encode(), f"clipbridge-reconnect:https://{DNS}:{nonce}".encode(), "sha256").hex()
+    assert as_json(body)["connection_proof"] == expected
+    assert app.token.encode() not in body
+    assert "connection_proof" not in as_json(request(app.base, "/api/health?nonce=invalid")[2])
+    assert "local_config_id" not in as_json(request(app.base, "/api/health", headers={"X-Forwarded-Host": DNS})[2])
+    assert server.running_instance(app.port, server.config_identity(app.config_path))
+    assert not server.running_instance(app.port, server.config_identity(app.config_path.with_name("different.json")))
 
 
 def test_startup_toggle(app, tmp_path):
@@ -804,7 +918,7 @@ def test_cors_allows_only_same_tailnet_origins(app):
 def test_pair_from_hub_origin(app):
     code = app.pairing.info()["code"]
     status, headers, body = request(app.base, "/api/pair", method="POST", json_body={"code": code}, headers={"Origin": HUB})
-    assert status == 200 and as_json(body)["token"] == app.token and headers["Access-Control-Allow-Origin"] == HUB
+    assert status == 200 and app.token_matches(as_json(body)["token"]) and headers["Access-Control-Allow-Origin"] == HUB
 
 
 def test_health_includes_pc_name(app):
@@ -1925,3 +2039,62 @@ def test_migrate_legacy_data_copies_once(tmp_path):
 
 def test_not_packaged_when_running_from_source():
     assert server.PACKAGED is False and server.current_package_family() is None
+
+
+def test_device_revocation_is_individual_and_persistent(app):
+    def pair():
+        return as_json(request(app.base, "/api/pair", method="POST", json_body=app.pairing.info())[2])["token"]
+
+    first, second = pair(), pair()
+    assert first != second
+    devices = app.device_list()
+    assert len(devices) == 2 and first not in json.dumps(devices)
+    device = app.device_id(first)
+    assert app.ensure_serve()["ok"]
+    nonce = "12" * 16
+    proof = as_json(request(app.base, f"/api/health?nonce={nonce}&device={device}")[2])
+    assert proof["connection_proof"] == hmac.digest(first.encode(), f"clipbridge-reconnect:https://{DNS}:{nonce}".encode(), "sha256").hex()
+    conn = http.client.HTTPConnection("127.0.0.1", app.port, timeout=3)
+    conn.request("GET", f"/api/events?t={first}")
+    response = conn.getresponse()
+    try:
+        read_sse_event(response)
+        assert admin(app, "device/revoke", {"id": device})[0] == 200
+        assert admin(app, "device/revoke", {"id": device})[0] == 404
+        app.write_clipboard("after revoke")
+        assert b"after revoke" not in response.read()
+    finally:
+        conn.close()
+    assert request(app.base, "/api/clip", token=first)[0] == 401
+    assert request(app.base, "/api/clip", token=second)[0] == 200
+    assert "connection_proof" not in as_json(request(app.base, f"/api/health?nonce={nonce}&device={device}")[2])
+    saved = server.load_config(app.config_path)["paired_devices"]
+    assert list(saved) == [app.device_id(second)]
+    app.rotate_token()
+    assert not app.token_matches(second)
+
+
+def test_unlimited_license_stays_local(app, monkeypatch):
+    monkeypatch.setattr(server, "LICENSE_PUBLIC_KEY", TEST_PUBLIC)
+    key = issue_key()
+    assert request(app.base, "/api/license", method="POST", token=app.token, json_body={"key": key})[0] == 400
+    app.apply_license(key)
+    info = as_json(request(app.base, "/api/license", token=app.token)[2])
+    assert info == {"pro": True, "id": None, "expires": None, "key": None}
+
+
+def test_retention_excludes_pins_and_removes_images(pro):
+    pro.history.add_text("keep", "pc")
+    pro.history.entries[0].update(pinned=True, created=1)
+    pro.history.add_text("expire", "pc")
+    pro.history.entries[0]["created"] = 1
+    png = tiny_png(4, 2)
+    image = pro.history.add_image(png, pro._store_image(png), "pc")
+    pro.history.entries[0]["created"] = 1
+    pro.history.add_text("recent", "pc")
+    assert admin(pro, "history/settings", {"days": -1})[0] == 400
+    assert admin(pro, "history/settings", {"days": 7})[0] == 200
+    assert [e["text"] for e in pro.history.entries] == ["recent", "keep"]
+    assert not (pro.history.image_dir / image["file"]).exists()
+    assert server.load_config(pro.config_path)["history_days"] == 7
+    assert pro.history_enabled

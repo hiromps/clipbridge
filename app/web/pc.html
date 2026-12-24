@@ -83,10 +83,9 @@
 
     <section class="card step" aria-labelledby="step1">
       <div class="step-head"><span class="num">1</span><h2 id="step1">Tailscale の確認</h2></div>
-      <p class="lead">iPhone と PC を安全につなぐために Tailscale を使います。すべて緑になれば OK です。</p>
+      <p class="lead">ClipBridge が Tailscale の接続先を自動で設定します。QR コードが表示されたら、iPhone で読み取ってください。</p>
       <ul id="checks" class="checks" aria-live="polite"><li><span class="icon">⏳</span><span>確認中…</span></li></ul>
       <div class="actions">
-        <button id="serveBtn" class="btn primary" type="button" hidden>HTTPS 公開を設定する</button>
         <button id="recheckBtn" class="btn" type="button">再確認</button>
       </div>
       <p id="serveMsg" class="msg" aria-live="polite"></p>
@@ -94,7 +93,8 @@
 
     <section class="card step" aria-labelledby="step2">
       <div class="step-head"><span class="num">2</span><h2 id="step2">iPhone で接続する</h2></div>
-      <p class="lead">iPhone に Tailscale アプリを入れて同じアカウントでログインし、接続をオンにしてから、カメラで QR コードを読み取ります。</p>
+      <p class="lead">iPhone の Tailscale で PC と同じアカウントにログインし、接続をオンにします。初回はカメラで QR コードを読み取り、Safari の共有メニューから「ホーム画面に追加」を選びます。</p>
+      <p class="hint">次回はホーム画面の ClipBridge を開くだけで、最後に使った PC に再接続します。別の PC を登録するときは、アプリ上部の PC 名 →「＋ PC を追加」から読み取ってください。</p>
       <div class="pair-grid">
         <div id="qr" class="qr" role="img" aria-label="接続用 QR コード"><div class="placeholder">手順 1 が完了すると QR コードが表示されます</div></div>
         <div class="pair-info">
@@ -107,6 +107,7 @@
         </div>
       </div>
       <div id="devices" class="devices" aria-live="polite"><p class="waiting">iPhone からの接続を待っています…</p></div>
+      <p class="hint">iPhone の「接続」に表示される接続 ID を確認してから、ペアリング単位で解除できます。同じ接続情報を使うホーム画面アプリやショートカットも停止します。旧版の共有接続を解除するには、設定で全端末を解除してから、残したい端末を再登録してください。</p>
     </section>
 
     <section class="card step" aria-labelledby="step3">
@@ -119,7 +120,7 @@
           <span><b>3</b>「追加」を押すと完成</span>
         </figcaption>
       </figure>
-      <p class="hint">以後はホーム画面のアイコンから開くだけ（接続設定は引き継がれます）。接続直後は iPhone 側に「初回セットアップ」が開き、この手順と、アプリを開かずに PC へ送るショートカットを図で案内します。あとから見るには iPhone のメニュー →「接続」→「セットアップガイド」。</p>
+      <p class="hint">以後はホーム画面のアイコンから開くだけ（接続設定は引き継がれます）。ショートカットの設定は iPhone のメニュー →「接続」→「セットアップガイド」から行えます。</p>
     </section>
       </div>
     </section>
@@ -171,6 +172,15 @@
       <p id="historyLock" class="lock-note" hidden>直近 100 件の履歴（検索・再送・ピン留め）は Pro で使えます。</p>
       <div id="historyBody" class="history-body" hidden>
         <label class="switch" for="historyToggle"><input id="historyToggle" type="checkbox"><span>履歴を記録する（この PC の設定ファイルに保存されます）</span></label>
+        <label for="historyDays">履歴の自動削除</label>
+        <select id="historyDays" class="text-input">
+          <option value="0">日数で削除しない</option>
+          <option value="1">24 時間後</option>
+          <option value="7">7 日後</option>
+          <option value="30">30 日後</option>
+          <option value="90">90 日後</option>
+        </select>
+        <p class="hint">ピン留めした履歴と、別のフォルダーに保存した画像は残ります。通常の履歴は最大 100 件です。</p>
         <input id="historySearch" class="text-input" type="search" placeholder="履歴を検索" autocomplete="off" aria-label="履歴を検索">
         <ul id="historyList" class="history-list"></ul>
         <div class="actions">

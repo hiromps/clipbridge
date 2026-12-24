@@ -12,6 +12,11 @@ Partner Center では「登録情報のインポート › フォルダーのイ
   どの言語の登録情報も作られない（まだパッケージを上げていない製品のエクスポートは default しかない）
 - 画像のパスは、選んだフォルダーの名前から書く（例: store-listing/images/screenshot-1.png）
 - フォルダーの中の .csv は 1 つだけにする
+
+このインポートに入らない設定（提出のたびに Partner Center で確かめる）:
+- 「プロパティ › 製品の申告」の「このアプリではユーザーが購入を行うことができますが、Microsoft Store
+  コマース システムは使用されません」にチェックを入れる。説明文に Pro（Stripe 決済）の案内があるので、
+  これが無いと審査で落ちる（2026-11 に「In-Product Purchase Found In: Metadata-Description」で不合格）
 """
 from __future__ import annotations
 
@@ -63,10 +68,11 @@ iPhone は Apple Inc. の商標です。
 SHORT_DESCRIPTION = "iPhone と Windows PC のあいだで、コピーした文字や画像を受け渡すアプリ。Tailscale のネットワークで端末どうしが直接つながり、内容は当社のサーバーを通りません。"
 
 RELEASE_NOTES = """\
-Microsoft Store 版の最初のリリースです。
-・iPhone のショートカット 1 つで、同じ Tailscale アカウントのすべての PC に文字を届けられるようになりました
-・アップデートは Microsoft Store から自動で行われます
-・サインイン時の自動起動は Windows の設定（アプリ › スタートアップ）で切り替えられます
+・iPhone の画面から QR コードを読み取り、PC を追加できるようになりました。カメラの切り替えにも対応しています。
+・ホーム画面から起動すると、最後に使った PC に自動で再接続します。
+・接続診断と PC 一覧の状態表示を追加し、表示名・アイコン・お気に入りを設定できるようになりました。
+・PC から新しいペアリングを個別に解除できるようになりました。
+・Pro の履歴に自動削除の設定を追加しました。ピン留めした履歴は残ります。
 """
 
 FEATURES = [

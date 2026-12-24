@@ -5,7 +5,7 @@
  * サーバーが __VERSION__ を実際の版に置き換えて配るので、版が変わるとキャッシュも入れ替わる。
  */
 const VERSION = '__VERSION__';
-const CACHE = 'clipbridge-shell-' + VERSION;
+const CACHE = 'clipbridge-shell-pwa2-' + VERSION;
 const SHELL = ['/', '/style.css', '/nav.js', '/app.js', '/vendor/qrcode.js', '/img/flow-overview.webp', '/img/add-to-home.webp', '/img/shortcut-setup.webp', '/img/done.webp', '/icon-180.png', '/icon-512.png'];
 
 self.addEventListener('install', (event) => {
@@ -19,7 +19,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys.filter((key) => key.startsWith('clipbridge-shell-') && key !== CACHE).map((key) => caches.delete(key))))
       .then(() => self.clients.claim()),
   );
 });
@@ -32,22 +32,14 @@ self.addEventListener('fetch', (event) => {
   const isIndex = url.pathname === '/';
   if (!isIndex && !SHELL.includes(url.pathname)) return; // /pc, /api, manifest などは素通し
 
-  const cacheKey = isIndex ? '/' : url.pathname;
+  // QR とペアリング結果は必ずサーバーへ。個別の manifest を含む HTML は保存しない。
+  if (isIndex && (url.searchParams.has('code') || url.searchParams.has('pair'))) return;
+  const cacheKey = url.pathname;
   event.respondWith((async () => {
     const cache = await caches.open(CACHE);
-    try {
-      // ネットワーク優先: 更新をすぐ反映し、成功したらキャッシュを更新する
-      const response = await fetch(request);
-      const landedOnIndex = !response.redirected && new URL(response.url).pathname === '/';
-      if (response.ok && response.type === 'basic' && (!isIndex || landedOnIndex)) {
-        cache.put(cacheKey, response.clone());
-      }
-      return response;
-    } catch (error) {
-      // オフライン（ハブ PC が落ちている）: キャッシュした殻を返す。app.js が別の PC へ接続できる
-      const cached = await cache.match(cacheKey);
-      if (cached) return cached;
-      throw error;
-    }
+    const cached = await cache.match(cacheKey);
+    // ハブがオフラインでも起動を待たせない。更新は新しい SW の install で一式取得。
+    if (cached) return cached;
+    return fetch(request);
   })());
 });

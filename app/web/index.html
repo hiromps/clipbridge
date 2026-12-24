@@ -31,6 +31,25 @@
     </div>
   </header>
 
+  <dialog id="pcEditor" aria-labelledby="editorTitle">
+    <form id="editPcForm" class="view">
+      <h2 id="editorTitle">PC の表示設定</h2>
+      <p class="hint" id="editHost"></p>
+      <label for="editName">この端末での表示名</label>
+      <input class="text-input" id="editName" maxlength="32" autocomplete="off">
+      <label for="editIcon">アイコン</label>
+      <select class="text-input" id="editIcon">
+        <option value="">なし</option><option>🖥️</option><option>💻</option><option>🏠</option>
+        <option>🏢</option><option>🎮</option><option>🎨</option><option>📚</option>
+      </select>
+      <label class="switch"><input type="checkbox" id="editFavorite">お気に入りとして上に表示</label>
+      <div class="actions">
+        <button id="editCancel" class="btn" type="button">キャンセル</button>
+        <button class="btn primary" type="submit">保存</button>
+      </div>
+      <button class="link danger" id="editRemove" type="button">この端末の一覧から削除</button>
+    </form>
+  </dialog>
   <div class="shell">
     <nav id="sidebar" class="sidebar" aria-label="メニュー">
       <ul class="nav-list">
@@ -43,14 +62,27 @@
     <div id="navScrim" class="nav-scrim" hidden></div>
 
   <main>
+    <section id="recovery" class="card recovery" hidden aria-labelledby="recoveryTitle">
+      <h2 id="recoveryTitle" role="status"></h2>
+      <p class="hint" id="recoveryHint"></p>
+      <div class="actions">
+        <button id="retryBtn" class="btn primary" type="button">今すぐ再接続</button>
+        <button id="repairBtn" class="btn" type="button">QR でつなぎ直す</button>
+      </div>
+    </section>
+    <section id="diagnostics" class="card" hidden>
+      <div class="card-head"><h2>接続診断</h2><button id="diagnoseBtn" class="link" type="button">再確認</button></div>
+      <p id="diagnosis" class="hint" role="status"></p>
+    </section>
     <!-- ペアリング画面 -->
     <section id="pairView" class="view" hidden>
       <div class="intro">
         <h1>PC とつなぐ</h1>
-        <p class="lead">PC の ClipBridge 画面に表示されている<strong>6 桁のコード</strong>を入力してください。QR コードを読み取った場合は自動で接続されます。</p>
+        <p class="lead">PC と iPhone で同じ Tailscale ネットワークに接続し、PC の ClipBridge 画面を開いてください。</p>
+        <button id="pairScanBtn" class="btn primary big" type="button">QR コードで接続</button>
       </div>
       <form id="pairForm" class="card" autocomplete="off">
-        <label class="label" for="codeInput">ペアリングコード</label>
+        <label class="label" for="codeInput">または、この PC の 6 桁のコードを入力</label>
         <input id="codeInput" class="code-input" type="text" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="one-time-code" placeholder="000000" aria-describedby="pairMsg">
         <button id="pairButton" class="btn primary big" type="submit">接続する</button>
         <p id="pairMsg" class="msg" role="alert" aria-live="polite"></p>
@@ -58,7 +90,7 @@
       <details class="card help">
         <summary>PC 側の準備がまだの場合</summary>
         <ol>
-          <li>PC で <code>ClipBridge.bat</code> をダブルクリックして起動する</li>
+          <li>PC で ClipBridge を起動し、「iPhone と接続」を開く</li>
           <li>PC と iPhone の両方で Tailscale アプリにログインして接続をオンにする</li>
           <li>PC の画面に表示された QR コードを iPhone のカメラで読み取る</li>
         </ol>
@@ -155,6 +187,7 @@
           <h2 id="connTitle">接続</h2>
           <span id="pcName" class="meta"></span>
         </div>
+        <button id="reconnectBtn" class="btn block" type="button">この PC に再接続</button>
         <button id="addFromSettingsBtn" class="btn block" type="button">別の PC を追加する</button>
         <p class="hint">複数の PC を登録すると、画面上部の PC 名をタップして切り替えられます。</p>
         <button id="guideBtn" class="btn block" type="button">セットアップガイド（ホーム画面・ショートカット）</button>
@@ -181,7 +214,7 @@
           <li><b>iPhone → PC</b>「PC へ送る」で送信</li>
           <li><b>写真・画像</b>どちらの向きにも</li>
         </ul>
-        <p class="hint">同期はこの画面を開いている間だけ（iOS の仕様）。次の 2 つを設定すると、もっと手軽になります。</p>
+        <p class="hint">画面を開いている間に同期します。ショートカットは「接続」→「セットアップガイド」から設定できます。</p>
       </section>
 
       <section class="card onboard-step" data-step="home" hidden>
@@ -191,7 +224,7 @@
           <li><b>2</b>ホーム画面に追加</li>
           <li><b>3</b>「追加」を押すと完成</li>
         </ol>
-        <p class="hint">追加したアイコンから開くだけで PC のクリップボードが見られます。コードの再入力は不要です。</p>
+        <p class="hint">追加後は、PC と接続できるうちにアイコンを一度開いてください。ショートカットの設定は「接続」→「セットアップガイド」から行えます。</p>
       </section>
 
       <section class="card onboard-step" data-step="shortcut" hidden>
@@ -252,14 +285,16 @@
     <!-- PC の追加 -->
     <section id="addView" class="view" hidden>
       <div class="intro">
-        <h1>PC を追加</h1>
-        <p class="lead">追加する PC の ClipBridge 画面で QR コードを表示してください。</p>
+        <h1 id="addTitle">PC を追加</h1>
+        <p class="lead">PC の ClipBridge 画面にある QR コードを読み取ってください。</p>
       </div>
       <section class="card">
         <button id="scanBtn" class="btn primary big block" type="button">カメラで QR コードを読み取る</button>
-        <video id="scanVideo" muted playsinline hidden aria-label="QR コード読み取り用カメラ"></video>
+        <div id="scanFrame" hidden><video id="scanVideo" muted playsinline hidden aria-label="QR コード読み取り用カメラ"></video></div>
         <p id="scanMsg" class="msg" role="status"></p>
+        <button id="scanFlip" class="btn block" type="button" hidden>前面カメラに切り替え</button>
         <button id="scanStop" class="btn block" type="button" hidden>カメラを閉じる</button>
+        <button id="repairCodeBtn" class="btn block" type="button" hidden>この PC の 6 桁のコードで再接続</button>
       </section>
       <section class="card" aria-labelledby="peersTitle">
         <div class="card-head">
@@ -271,6 +306,7 @@
           <summary>一覧に出ない PC を URL で追加</summary>
           <label class="label" for="peerUrlInput">PC の URL（その PC のセットアップ画面「iPhone で開く URL」）</label>
           <input id="peerUrlInput" class="text-input" type="url" inputmode="url" placeholder="https://pc-name.tailxxxx.ts.net/" autocapitalize="off" autocorrect="off" spellcheck="false">
+          <p id="peerUrlMsg" class="msg error" role="alert"></p>
           <button id="peerUrlBtn" class="btn block" type="button">この URL の PC を選ぶ</button>
         </details>
       </section>

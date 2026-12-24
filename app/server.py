@@ -31,6 +31,7 @@ import argparse
 import base64
 import concurrent.futures
 import ctypes
+import errno
 import hashlib
 import hmac
 import html
@@ -54,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-__version__ = "2.9.0"
+__version__ = "2.10.0"
 APP_NAME = "ClipBridge"
 FROZEN = bool(getattr(sys, "frozen", False))  # PyInstaller でビルドした exe 版か
 ROOT = Path(__file__).resolve().parent
@@ -100,9 +101,12 @@ STATE_PATH = DATA_DIR / "desktop.json"  # インストール先の記録（旧�
 VERSIONS_DIR = DATA_DIR / "versions"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8787
+LOCAL_FALLBACK_PORTS = (8788, 8789, 8790, 8791)
 MAX_BYTES = 1024 * 1024
 MAX_IMAGE_BYTES = 30 * 1024 * 1024  # iPhone の写真（HEIC → JPEG 変換後で数 MB）に十分な上限
 HTTPS_PORTS = (443, 8443, 8444, 8445)
+SERVE_CHECK_INTERVAL = 15.0
+HISTORY_RETENTION_DAYS = (0, 1, 7, 30, 90)
 PAIR_MAX_ATTEMPTS = 5
 WATCH_INTERVAL = 0.5
 SSE_HEARTBEAT = 15.0
@@ -969,6 +973,23 @@ class ClipHistory:
             self._save()
             return True
 
+    def expire(self, days: int) -> int:
+        if not days:
+            return 0
+        cutoff = time.time() - days * 86400
+        with self._lock:
+            expired = [e for e in self.entries if not e.get("pinned") and e.get("created", 0) < cutoff]
+            if not expired:
+                return 0
+            expired_ids = {e["id"] for e in expired}
+            self.entries = [e for e in self.entries if e["id"] not in expired_ids]
+            retained = {e.get("file") for e in self.entries}
+            for e in expired:
+                if e.get("file") not in retained:
+                    self._remove_file(e)
+            self._save()
+            return len(expired)
+
     def clear(self, keep_pinned: bool = True) -> int:
         with self._lock:
             removed = [entry for entry in self.entries if not (keep_pinned and entry.get("pinned"))]
@@ -1284,6 +1305,8 @@ class Tailscale:
         return None
 
     def available(self) -> bool:
+        if not self.exe:
+            self.exe = shutil.which("tailscale") or self._default_path()
         return bool(self.exe)
 
     def run(self, *args: str, timeout: float = 10) -> tuple[int, str, str]:
@@ -1305,22 +1328,24 @@ class Tailscale:
         return completed.returncode, completed.stdout, completed.stderr
 
     def status(self) -> dict | None:
-        code, out, _ = self.run("status", "--json")
-        if code != 0 or not out.strip():
-            return None
+        _, out, _ = self.run("status", "--json")
         try:
-            return json.loads(out)
+            value = json.loads(out)
         except ValueError:
             return None
+        return value if isinstance(value, dict) else None
 
     def serve_config(self) -> dict | None:
         code, out, _ = self.run("serve", "status", "--json")
         if code != 0:
             return None
         try:
-            return json.loads(out) if out.strip() else {}
+            value = json.loads(out) if out.strip() else None
         except ValueError:
+            return None
+        if value is None:
             return {}
+        return value if isinstance(value, dict) else None
 
     def serve_https(self, https_port: int, local_port: int) -> tuple[bool, str]:
         code, out, err = self.run(
@@ -1330,37 +1355,62 @@ class Tailscale:
 
 
 def proxy_target_port(proxy: str) -> int | None:
-    parts = urlsplit(proxy if "://" in proxy else "http://" + proxy)
-    if parts.hostname not in ("127.0.0.1", "localhost", "::1"):
-        return None
     try:
+        parts = urlsplit(proxy if "://" in proxy else "http://" + proxy)
+        if (parts.scheme != "http" or parts.hostname not in ("127.0.0.1", "localhost", "::1")
+                or parts.username is not None or parts.path not in ("", "/") or parts.query or parts.fragment):
+            return None
         return parts.port
     except ValueError:
         return None
 
 
-def classify_port(serve: dict | None, dns: str, port: int, local_port: int) -> str:
+def classify_port(serve: dict | None, dns: str, port: int, local_port: int, previous_port: int | None = None) -> str:
     """Tailscale Serve の HTTPS ポートが ours / free / taken のどれかを判定する。"""
     serve = serve or {}
     tcp_entry = (serve.get("TCP") or {}).get(str(port))
-    handlers = ((serve.get("Web") or {}).get(f"{dns}:{port}") or {}).get("Handlers") or {}
+    host_port = f"{dns}:{port}"
+    web = serve.get("Web") or {}
+    handlers = (web.get(host_port) or {}).get("Handlers") or {}
     root = handlers.get("/") or {}
-    if root.get("Proxy") and proxy_target_port(root["Proxy"]) == local_port:
-        return "ours"
-    if tcp_entry is None and not handlers:
-        return "free"
+    if any(str(port) in (session.get("TCP") or {}) for session in (serve.get("Foreground") or {}).values()):
+        return "taken"
     if tcp_entry is not None and not tcp_entry.get("HTTPS"):
         return "taken"
-    if not root:
-        return "free"
-    return "taken"
+    target = proxy_target_port(root["Proxy"]) if isinstance(root.get("Proxy"), str) else None
+    if funnel_enabled(serve, dns, port):
+        return "funnel" if target == local_port else "taken"
+    if any(
+        path != "/" and (path.rstrip("/") in STATIC_FILES
+                 or path.lstrip("/").split("/", 1)[0] in ("api", "pc", "img", "manifest.webmanifest")
+                         or path.startswith("/apple-touch-icon"))
+        for path in handlers
+    ):
+        return "taken"
+    if target == local_port:
+        return "ours"
+    if previous_port is not None and root == {"Proxy": f"http://127.0.0.1:{previous_port}"}:
+        return "repair"
+    return "taken" if root else "free"
 
 
-def choose_https_port(serve: dict | None, dns: str, local_port: int) -> tuple[int | None, str]:
-    for port in HTTPS_PORTS:
-        state = classify_port(serve, dns, port, local_port)
-        if state in ("ours", "free"):
-            return port, state
+def choose_https_port(
+    serve: dict | None, dns: str, local_port: int, route: dict | None = None, excluded: set[int] | None = None,
+) -> tuple[int | None, str]:
+    if serve is None:
+        return None, "unknown"
+    route = route or {}
+    saved_port = route.get("https_port") if route.get("dns") == dns else None
+    candidates = sorted(HTTPS_PORTS, key=lambda port: port != saved_port)
+    states = {
+        port: classify_port(serve, dns, port, local_port, route.get("local_port") if port == saved_port else None)
+        for port in candidates
+    }
+    # Funnel はポート全体に効くため、既に ClipBridge を公開している場合は管理者に知らせる。
+    for state in ("funnel", "ours", "repair", "free"):
+        for port, current in states.items():
+            if current == state and port not in (excluded or ()):
+                return port, state
     return None, "taken"
 
 
@@ -1372,7 +1422,10 @@ def funnel_enabled(serve: dict | None, dns: str, port: int) -> bool:
     return bool(((serve or {}).get("AllowFunnel") or {}).get(f"{dns}:{port}"))
 
 
-def summarize_tailscale(installed: bool, status: dict | None, serve: dict | None, local_port: int) -> dict:
+def summarize_tailscale(
+    installed: bool, status: dict | None, serve: dict | None, local_port: int, route: dict | None = None,
+    excluded: set[int] | None = None,
+) -> dict:
     """ダッシュボード用のチェック結果にまとめる（純粋関数）。"""
     checks: list[dict] = []
 
@@ -1422,16 +1475,16 @@ def summarize_tailscale(installed: bool, status: dict | None, serve: dict | None
     https_port: int | None = None
     serve_state = "unknown"
     if dns:
-        https_port, serve_state = choose_https_port(serve, dns, local_port)
+        https_port, serve_state = choose_https_port(serve, dns, local_port, route, excluded)
     label_serve = "ClipBridge を HTTPS で公開している（Tailscale Serve）"
-    if serve_state == "ours" and https_port:
+    if serve_state in ("ours", "funnel") and https_port:
         add("serve", label_serve, "ok", public_url(dns, https_port))
-    elif serve_state == "free" and https_port:
-        add("serve", label_serve, "warn", f"未設定（ポート {https_port} を使います）", "「HTTPS 公開を設定する」を押してください。")
+    elif serve_state in ("free", "repair") and https_port:
+        add("serve", label_serve, "warn", f"調整先の HTTPS ポート {https_port}", "自動で再確認します。すぐに試すには「再確認」を押してください。")
     elif serve_state == "taken":
         add("serve", label_serve, "fail", "空いている HTTPS ポートがありません", "tailscale serve status で既存の設定を確認してください。")
     else:
-        add("serve", label_serve, "fail", "MagicDNS 名が取得できません", "")
+        add("serve", label_serve, "fail", "Serve の設定を確認できません" if dns else "MagicDNS 名が取得できません")
 
     if dns and https_port:
         if funnel_enabled(serve, dns, https_port):
@@ -1451,7 +1504,7 @@ def summarize_tailscale(installed: bool, status: dict | None, serve: dict | None
         "dns_name": dns,
         "https_port": https_port,
         "serve_state": serve_state,
-        "public_url": public_url(dns, https_port) if (dns and https_port and serve_state == "ours") else None,
+        "public_url": public_url(dns, https_port) if ready and dns and https_port else None,
         "planned_url": public_url(dns, https_port) if (dns and https_port) else None,
         "ready": ready,
     }
@@ -1646,11 +1699,23 @@ def load_config(path: Path) -> dict:
     return data
 
 
+_CONFIG_LOCK = threading.RLock()
+
+
 def save_config(path: Path, data: dict) -> None:
+    with _CONFIG_LOCK:
+        _write_config(path, data)
+
+
+def _write_config(path: Path, data: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temp = path.with_suffix(".json.tmp")
     temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(temp, path)
+
+
+def config_identity(path: Path) -> str:
+    return hashlib.sha256(os.path.normcase(str(path.resolve())).encode("utf-8")).hexdigest()
 
 
 def device_name(user_agent: str) -> str:
@@ -2122,6 +2187,7 @@ class ClipBridgeApp:
         self.packaged = packaged
         self.startup_state = startup_state or store_startup_enabled
         self.config_path = config_path
+        self.config_id = config_identity(config_path)
         self.config = load_config(config_path)
         self.token: str = self.config["token"]
         self.pc_name = self.config.get("pc_name") or socket.gethostname()
@@ -2139,6 +2205,9 @@ class ClipBridgeApp:
         self._license_refresh_error: str | None = None
         self.history = ClipHistory(history_path or config_path.with_name("history.json"))
         self.history_enabled = bool(self.config.get("history_enabled", True))
+        days = self.config.get("history_days")
+        self.history_days = days if type(days) is int and days in HISTORY_RETENTION_DAYS else 0
+        self.history.expire(self.history_days)
         # ショートカットで届いた文字を、同じ Tailscale アカウントのほかの PC と転送しあう（送る・受け取るの両方）
         self.relay_enabled = bool(self.config.get("relay_enabled", True))
         self.image_rules = {
@@ -2161,11 +2230,22 @@ class ClipBridgeApp:
         self.state = ClipState()
         self.pairing = Pairing()
         self.devices: dict[str, dict] = {}
-        self._devices_lock = threading.Lock()
+        # 設定ファイル書き込み中に端末一覧を変更しない。
+        self._devices_lock = _CONFIG_LOCK
+        self.paired = self.config.setdefault("paired_devices", {})
+        self._devices_saved = time.monotonic()
         self.tailscale = tailscale or Tailscale()
         self._ts_lock = threading.Lock()
+        self._serve_lock = threading.Lock()
+        self._serve_route_path = config_path.with_suffix(".serve.json")
+        try:
+            route = json.loads(self._serve_route_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            route = None
+        self._serve_route = route if isinstance(route, dict) else {}
         self._ts_cache: tuple[float, dict | None] = (0.0, None)
         self._ts_status: dict | None = None
+        self._ts_serve: dict | None = None
         self._suffix_cache: tuple[float, str | None] = (0.0, None)
         self._peers_lock = threading.Lock()
         self._peers_cache: tuple[float, dict | None] = (0.0, None)
@@ -2308,6 +2388,14 @@ class ClipBridgeApp:
         self.hotkeys.stop()
         self.log("license removed")
 
+    def phone_license(self) -> dict:
+        # 無期限キーは PC ローカル専用。状態の判定とキーの取得を同じロック内で行う。
+        with self._license_lock:
+            status = self.license_status()
+            share = status["pro"] and bool(status["expires"])
+            return {"pro": status["pro"], "id": status["id"] if share else None,
+                    "expires": status["expires"] if share else None, "key": self._stored_license() if share else None}
+
     def offer_license(self, key: str) -> dict:
         """iPhone が別の PC から運んできたキーを受け取る。いまより良いときだけ入れ替える。"""
         info = parse_license(key)
@@ -2321,6 +2409,8 @@ class ClipBridgeApp:
                 mine, theirs = current.get("deadline"), info.get("deadline")
                 if mine is None or (theirs is not None and theirs <= mine):
                     return {"applied": False, "reason": "up_to_date"}
+            if not info.get("expires"):
+                raise ValueError("無期限キーは PC のセットアップ画面でのみ適用できます")
             self._set_license(key, info)
         self.log(f"license received from phone: {info['id']}")
         return {"applied": True, "reason": None}
@@ -2401,7 +2491,10 @@ class ClipBridgeApp:
             except OSError as exc:
                 self.log(f"history write failed: {type(exc).__name__}")
 
-    def set_history_enabled(self, enabled: bool) -> None:
+    def set_history_enabled(self, enabled: bool, days: int | None = None) -> None:
+        if days is not None:
+            self.config["history_days"] = self.history_days = days
+            self.history.expire(days)
         self.history_enabled = bool(enabled)
         self.config["history_enabled"] = self.history_enabled
         save_config(self.config_path, self.config)
@@ -2594,8 +2687,12 @@ class ClipBridgeApp:
 
     def _watch_loop(self) -> None:
         last_sequence = None
+        next_cleanup = time.monotonic() + 60
         while not self.stopping:
             try:
+                if time.monotonic() >= next_cleanup:
+                    next_cleanup = time.monotonic() + 60
+                    self.history.expire(self.history_days)
                 sequence = self.clipboard.sequence()
                 if sequence != last_sequence:
                     last_sequence = sequence
@@ -2712,15 +2809,15 @@ class ClipBridgeApp:
     def tailscale_summary(self, force: bool = False) -> dict:
         with self._ts_lock:
             cached_at, cached = self._ts_cache
-            if not force and cached is not None and time.time() - cached_at < 3:
+            if not force and cached is not None and time.monotonic() - cached_at < 5:
                 return cached
-        installed = self.tailscale.available()
-        status = self.tailscale.status() if installed else None
-        serve = self.tailscale.serve_config() if installed else None
-        summary = summarize_tailscale(installed, status, serve, self.port)
-        with self._ts_lock:
-            self._ts_cache = (time.time(), summary)
+            installed = self.tailscale.available()
+            status = self.tailscale.status() if installed else None
+            serve = self.tailscale.serve_config() if installed else None
+            summary = summarize_tailscale(installed, status, serve, self.port, self._serve_route)
+            self._ts_cache = (time.monotonic(), summary)
             self._ts_status = status
+            self._ts_serve = serve
         return summary
 
     def tailnet_suffix(self) -> str | None:
@@ -2768,70 +2865,125 @@ class ClipBridgeApp:
         return result
 
     def ensure_serve(self) -> dict:
-        """Tailscale Serve で HTTPS 公開を設定する（他サービスの設定は上書きしない）。"""
-        summary = self.tailscale_summary(force=True)
-        if not summary["installed"]:
-            result = {"ok": False, "message": "Tailscale が見つかりません。インストールしてログインしてください。"}
-        elif summary["backend_state"] != "Running" or not summary["dns_name"]:
-            result = {"ok": False, "message": "Tailscale に接続してから「再確認」を押してください。"}
-        elif summary["serve_state"] == "ours":
-            result = {"ok": True, "message": f"HTTPS 公開は設定済みです: {summary['public_url']}"}
-        elif summary["serve_state"] == "free" and summary["https_port"]:
-            ok, output = self.tailscale.serve_https(summary["https_port"], self.port)
+        """Serve の設定を直し、変更後のルートを確認する。"""
+        with self._serve_lock:
             summary = self.tailscale_summary(force=True)
-            if ok and summary["serve_state"] == "ours":
-                result = {"ok": True, "message": f"HTTPS 公開を設定しました: {summary['public_url']}"}
+            attempted: set[int] = set()
+            failure = ""
+            while not self.stopping:
+                if summary["ready"]:
+                    route = {"dns": summary["dns_name"], "https_port": summary["https_port"], "local_port": self.port}
+                    if route != self._serve_route:
+                        try:
+                            save_config(self._serve_route_path, route)
+                        except OSError as exc:
+                            self.log(f"Serve の接続情報を保存できません: {exc}")
+                        else:
+                            self._serve_route = route
+                    message = f"接続できます: {summary['public_url']}"
+                    break
+                problem = next((check for check in summary["checks"] if check["id"] != "serve" and check["state"] == "fail"), None)
+                if problem:
+                    message = problem["hint"] or problem["detail"]
+                    break
+                dns = summary["dns_name"]
+                port, state = choose_https_port(self._ts_serve, dns, self.port, self._serve_route, attempted)
+                if state not in ("free", "repair") or port is None:
+                    message = failure or next(check["detail"] for check in summary["checks"] if check["id"] == "serve")
+                    break
+                attempted.add(port)
+                _, output = self.tailscale.serve_https(port, self.port)
+                summary = self.tailscale_summary(force=True)
+                if not summary["ready"]:
+                    failure = f"HTTPS ポート {port} を設定できませんでした。{output}"
+                    if "denied" in output.lower() or "拒否" in output:
+                        message = (
+                            f"{failure} 管理者として開いた PowerShell で実行してください。"
+                            f" tailscale serve --bg --https={port} http://127.0.0.1:{self.port}"
+                        )
+                        break
             else:
-                hint = ""
-                if "denied" in output.lower() or "拒否" in output:
-                    hint = (
-                        " 管理者として開いた PowerShell で次を実行してください: "
-                        f"tailscale serve --bg --https={summary['https_port']} http://127.0.0.1:{self.port}"
-                    )
-                result = {"ok": False, "message": f"設定に失敗しました: {output or '原因不明'}{hint}"}
-        else:
-            result = {"ok": False, "message": "空いている HTTPS ポートがありません。tailscale serve status を確認してください。"}
-        result["at"] = time.time()
-        self.serve_result = result
-        self.log(f"tailscale serve: {'ok' if result['ok'] else 'failed'}")
-        return result
+                message = "ClipBridge を終了しています。"
+            result = {"ok": summary["ready"], "message": message, "at": time.time()}
+            if self.serve_result is None or self.serve_result["message"] != message:
+                self.log(f"tailscale serve: {'ok' if result['ok'] else 'failed'}")
+            self.serve_result = result
+            return result
+
+    def start_serve_monitor(self, interval: float = SERVE_CHECK_INTERVAL) -> threading.Thread:
+        return self._start_periodic("tailscale-serve", self.ensure_serve, 0, interval)
 
     # --- 端末記録 -----------------------------------------------------------
-    def record_device(self, handler: BaseHTTPRequestHandler) -> None:
-        user_agent = handler.headers.get("User-Agent", "")
+    @staticmethod
+    def device_info(handler: BaseHTTPRequestHandler) -> dict:
         forwarded = handler.headers.get("X-Forwarded-For", "")
-        ip = (forwarded.split(",")[0].strip() if forwarded else handler.client_address[0])
-        name = device_name(user_agent)
-        key = f"{ip}|{name}"
+        return {
+            "name": device_name(handler.headers.get("User-Agent", "")),
+            "ip": forwarded.split(",")[0].strip() if forwarded else handler.client_address[0],
+            "user": handler.headers.get("Tailscale-User-Login", ""),
+            "last_seen": time.time(),
+        }
+
+    @staticmethod
+    def device_id(token: str) -> str:
+        return hashlib.sha256(token.encode()).hexdigest()[:24]
+
+    def pair_device(self, handler: BaseHTTPRequestHandler) -> str:
+        token = "dev_" + secrets.token_urlsafe(32)
         with self._devices_lock:
-            self.devices[key] = {
-                "name": name,
-                "ip": ip,
-                "user": handler.headers.get("Tailscale-User-Login", ""),
-                "last_seen": time.time(),
-            }
-            if len(self.devices) > 10:
-                oldest = min(self.devices, key=lambda k: self.devices[k]["last_seen"])
-                del self.devices[oldest]
+            self.paired[self.device_id(token)] = {**self.device_info(handler), "token": token}
+            save_config(self.config_path, self.config)
+        return token
+
+    def revoke_device(self, device_id: str) -> bool:
+        with self._devices_lock:
+            if not isinstance(device_id, str) or device_id not in self.paired:
+                return False
+            del self.paired[device_id]
+            save_config(self.config_path, self.config)
+            return True
+
+    def record_device(self, handler) -> None:
+        info = self.device_info(handler)
+        supplied = handler._supplied_token() or ""
+        with self._devices_lock:
+            device = self.paired.get(self.device_id(supplied))
+            if device:
+                device.update(info)
+                if time.monotonic() - self._devices_saved >= 300:
+                    save_config(self.config_path, self.config)
+                    self._devices_saved = time.monotonic()
+            elif supplied == self.token:
+                key = (info["ip"], info["name"])
+                self.devices[key] = info
+                if len(self.devices) > 10:
+                    del self.devices[min(self.devices, key=lambda k: self.devices[k]["last_seen"])]
 
     def device_list(self) -> list[dict]:
         with self._devices_lock:
-            return sorted(self.devices.values(), key=lambda d: d["last_seen"], reverse=True)
+            items = [dict(id=k, **{field: v[field] for field in ("name", "ip", "user", "last_seen")})
+                     for k, v in self.paired.items()]
+            return sorted(items + list(self.devices.values()), key=lambda d: d["last_seen"], reverse=True)
 
-    # --- 管理 ---------------------------------------------------------------
     def rotate_token(self) -> None:
-        self.config["token"] = secrets.token_urlsafe(32)
-        save_config(self.config_path, self.config)
-        self.token = self.config["token"]
         with self._devices_lock:
+            self.config["token"] = self.token = secrets.token_urlsafe(32)
+            self.paired.clear()
             self.devices.clear()
+            save_config(self.config_path, self.config)
         self.pairing.rotate()
         self.log("token rotated")
+
+    def proof_key(self, device_id: str) -> str | None:
+        with self._devices_lock:
+            return self.paired.get(device_id, {}).get("token") if device_id else self.token
 
     def token_matches(self, supplied: str | None) -> bool:
         if not isinstance(supplied, str) or not supplied:
             return False
-        return hmac.compare_digest(supplied.encode("utf-8"), self.token.encode("utf-8"))
+        with self._devices_lock:
+            expected = self.paired.get(self.device_id(supplied), {}).get("token", self.token)
+            return hmac.compare_digest(supplied.encode(), expected.encode())
 
     def admin_status(self) -> dict:
         tailscale = self.tailscale_summary()
@@ -2865,7 +3017,7 @@ class ClipBridgeApp:
             "last_image": None if self.last_image is None else {**self.last_image, "copyable": self._last_phone_image is not None},
             "pro": self.pro,
             "license": self.license_status(),
-            "history": {"enabled": self.history_enabled, **self.history.counts(), "limit": HISTORY_LIMIT},
+            "history": {"enabled": self.history_enabled, "days": self.history_days, **self.history.counts(), "limit": HISTORY_LIMIT},
             "relay": {"enabled": self.relay_enabled, "last": self.last_relay},
             "image_rules": self.image_settings(),
             "hotkeys": self.hotkey_status(),
@@ -2964,6 +3116,7 @@ def make_handler(app: ClipBridgeApp):
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("X-ClipBridge-App", APP_NAME)
             cors = self._cors_origin()
             if cors:
                 self.send_header("Access-Control-Allow-Origin", cors)
@@ -3174,12 +3327,24 @@ def make_handler(app: ClipBridgeApp):
                 return self._file("icon-180.png", "image/png")
             if path == "/api/health":
                 update = app.updater.info
-                return self._json(200, {
+                health = {
                     "ok": True, "app": APP_NAME, "version": __version__, "pc_name": app.pc_name, "pro": app.pro,
                     "update_available": bool(update.get("available")),
                     "latest_version": update.get("latest") if update.get("available") else None,
                     "shortcut_url": SHORTCUT_URL,
-                })
+                }
+                if self._is_admin():
+                    health["local_config_id"] = app.config_id
+                nonce = query.get("nonce", "")
+                if re.fullmatch(r"[0-9a-f]{32}", nonce):
+                    url = app.tailscale_summary().get("public_url")
+                    proof_key = app.proof_key(query.get("device", ""))
+                    if url and proof_key:
+                        origin = url.rstrip("/").lower()
+                        health["connection_proof"] = hmac.digest(
+                            proof_key.encode("utf-8"), f"clipbridge-reconnect:{origin}:{nonce}".encode("ascii"), "sha256",
+                        ).hex()
+                return self._json(200, health)
             if path.startswith("/api/history"):
                 return self._history_get(path, query)
             if path.startswith("/pc/api/history"):
@@ -3207,12 +3372,7 @@ def make_handler(app: ClipBridgeApp):
                 if not self._require_token():
                     return
                 app.record_device(self)
-                status = app.license_status()
-                return self._json(200, {
-                    "pro": status["pro"], "id": status["id"] if status["pro"] else None,
-                    "expires": status["expires"] if status["pro"] else None,
-                    "key": app._stored_license() if status["pro"] else None,
-                })
+                return self._json(200, app.phone_license())
             if path == "/api/peers":
                 if not self._require_token():
                     return
@@ -3295,8 +3455,7 @@ def make_handler(app: ClipBridgeApp):
             if code:
                 if app.pairing.attempt(code):
                     app.log("pairing ok (link)")
-                    app.record_device(self)
-                    return self._redirect(f"/?t={app.token}")
+                    return self._redirect(f"/?t={app.pair_device(self)}")
                 return self._redirect("/?pair=invalid")
             token = query.get("t")
             if token and not app.token_matches(token):
@@ -3308,7 +3467,8 @@ def make_handler(app: ClipBridgeApp):
 
         def _serve_manifest(self, query: dict[str, str]) -> None:
             token = query.get("t")
-            start_url = f"/?t={token}" if app.token_matches(token) else "/"
+            # 初回引き継ぎ用。起動時の HTTP リクエストには含めない。
+            start_url = f"/#launch={token}" if app.token_matches(token) else "/"
             manifest = {
                 "name": APP_NAME,
                 "short_name": APP_NAME,
@@ -3340,13 +3500,20 @@ def make_handler(app: ClipBridgeApp):
                     self.send_header("Vary", "Origin")
                 self.end_headers()
                 self.wfile.write(b"retry: 3000\n\n")
+                token = self._supplied_token()
+                if not app.token_matches(token):
+                    return
                 self._sse_event("clip", app.state.snapshot())
                 while not app.stopping:
                     try:
                         payload = subscriber.get(timeout=SSE_HEARTBEAT)
                     except queue.Empty:
+                        if not app.token_matches(token):
+                            return
                         self.wfile.write(b": ping\n\n")
                         continue
+                    if not app.token_matches(token):
+                        return
                     self._sse_event("clip", payload)
             except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass
@@ -3413,8 +3580,7 @@ def make_handler(app: ClipBridgeApp):
                 app.log("pairing failed")
                 return self._error(401, "wrong_code", "コードが違います。PC の画面に表示されている最新のコードを入力してください")
             app.log("pairing ok")
-            app.record_device(self)
-            self._json(200, {"token": app.token, "pc_name": app.pc_name})
+            self._json(200, {"token": app.pair_device(self), "pc_name": app.pc_name})
 
         def _write_clip(self) -> None:
             if not self._require_token():
@@ -3544,6 +3710,10 @@ def make_handler(app: ClipBridgeApp):
             if action == "pair-code":
                 code = app.pairing.rotate()
                 return self._json(200, {"ok": True, "pair_code": code})
+            if action == "device/revoke":
+                if not isinstance(data, dict) or not app.revoke_device(data.get("id")):
+                    return self._error(404, "unknown_device", "登録が見つかりません")
+                return self._json(200, {"ok": True})
             if action == "token/rotate":
                 app.rotate_token()
                 return self._json(200, {"ok": True})
@@ -3603,8 +3773,13 @@ def make_handler(app: ClipBridgeApp):
                     return
                 sub = action[len("history/"):]
                 if sub == "settings":
-                    app.set_history_enabled(bool(data.get("enabled")))
-                    return self._json(200, {"ok": True, "enabled": app.history_enabled})
+                    if not isinstance(data, dict):
+                        return self._error(400, "bad_request", "設定が不正です")
+                    days = data.get("days", app.history_days)
+                    if type(days) is not int or days not in HISTORY_RETENTION_DAYS:
+                        return self._error(400, "bad_days", "保存期間を選んでください")
+                    app.set_history_enabled(bool(data.get("enabled", app.history_enabled)), days)
+                    return self._json(200, {"ok": True, "enabled": app.history_enabled, "days": days})
                 if sub == "clear":
                     return self._json(200, {"ok": True, "removed": app.history.clear(keep_pinned=data.get("keep_pinned", True))})
                 entry_id = str(data.get("id", ""))
@@ -3650,12 +3825,35 @@ def make_handler(app: ClipBridgeApp):
 # ---------------------------------------------------------------------------
 
 
-def running_instance(port: int) -> bool:
+def running_instance(port: int, config_id: str | None = None) -> bool:
+    if port == 0:
+        return False
     try:
-        with urllib.request.urlopen(f"http://{HOST}:{port}/api/health", timeout=1) as response:
-            return json.loads(response.read()).get("app") == APP_NAME
+        with urllib.request.urlopen(f"http://{HOST}:{port}/api/health", timeout=0.35) as response:
+            health = json.loads(response.read(8192))
+            return health.get("app") == APP_NAME and (config_id is None or health.get("local_config_id") == config_id)
     except Exception:  # noqa: BLE001
         return False
+
+
+def local_port_candidates(port: int) -> tuple[int, ...]:
+    if port == 0:
+        return (0,)
+    return (port, *(fallback for fallback in LOCAL_FALLBACK_PORTS if fallback != port))
+
+
+def bind_local_server(app: ClipBridgeApp, candidates: tuple[int, ...]) -> Server:
+    for index, port in enumerate(candidates):
+        app.port = port
+        try:
+            return app.serve()
+        except OSError as exc:
+            # Windows は予約済みのポートへの bind を WSAEACCES で拒むこともある。
+            if index == len(candidates) - 1 or (
+                exc.errno not in (errno.EADDRINUSE, errno.EACCES) and getattr(exc, "winerror", None) not in (10013, 10048)
+            ):
+                raise
+    raise ValueError("待ち受けポートの候補がありません")
 
 
 def notify(message: str) -> None:
@@ -3679,7 +3877,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--config", type=Path, default=CONFIG_PATH, help="設定ファイルの場所")
     parser.add_argument("--startup", choices=("on", "off"), help="Windows サインイン時の自動起動を登録/解除して終了")
     parser.add_argument("--no-update-check", action="store_true", help="起動時と定期の更新確認をしない")
-    parser.add_argument("--no-serve", action="store_true", help="Tailscale Serve の自動設定をしない（開発・テスト用）")
+    parser.add_argument("--no-serve", action="store_true", help="Tailscale Serve の自動設定と復旧をしない（開発・テスト用）")
     parser.add_argument("--wait-pid", type=int, metavar="PID", help="指定したプロセスの終了を待ってから起動する（更新・再起動用）")
     parser.add_argument("--install", action="store_true", help="exe 版: アプリを %%LOCALAPPDATA%%\\ClipBridge に保存してショートカットを作る")
     # 旧版（v1）の自動起動スクリプトが渡す引数。--no-browser と同じ扱い
@@ -3691,6 +3889,9 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if not 0 <= args.port <= 65535:
+        notify("--port は 0 から 65535 の範囲で指定してください。")
+        return 2
     if args.minimized:
         args.no_browser = True
 
@@ -3723,11 +3924,18 @@ def main(argv: list[str] | None = None) -> int:
                 command += ["--port", str(args.port)]
             if args.no_update_check:
                 command.append("--no-update-check")
+            if args.no_serve:
+                command.append("--no-serve")
             spawn_detached(command, cwd=target.parent)
             return 0
 
-    dashboard = f"http://{HOST}:{args.port}/pc"
-    if running_instance(args.port):
+    candidates = local_port_candidates(args.port)
+    config_id = config_identity(args.config)
+    existing_port = args.port if running_instance(args.port) else next(
+        (port for port in candidates[1:] if running_instance(port, config_id)), None,
+    )
+    if existing_port is not None:
+        dashboard = f"http://{HOST}:{existing_port}/pc"
         if not args.no_browser:
             webbrowser.open(dashboard)
         elif sys.stdout is not None:
@@ -3741,13 +3949,14 @@ def main(argv: list[str] | None = None) -> int:
             pass  # 引き継げなくても、新しく設定すれば使える
     app = ClipBridgeApp(port=args.port, config_path=args.config)
     try:
-        server = app.serve()
+        server = bind_local_server(app, candidates)
     except OSError as exc:
-        notify(f"ポート {args.port} で待ち受けできません: {exc}")
+        notify(f"ローカルポートで待ち受けできません（{', '.join(map(str, candidates))}）。{exc}")
         return 1
+    dashboard = f"http://{HOST}:{app.port}/pc"
     app.start_watcher()
     if not args.no_serve:
-        threading.Thread(target=app.ensure_serve, name="tailscale-serve", daemon=True).start()
+        app.start_serve_monitor()
     if not args.no_update_check:
         app.start_update_checker()
     app.start_license_refresher()

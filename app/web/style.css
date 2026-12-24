@@ -1,14 +1,42 @@
 /* ClipBridge 共通スタイル（iPhone 画面 / PC 画面）
    - モバイルファースト。間隔は --gap / --pad を画面幅に応じて伸縮させる
    - 320px（iPhone SE 1st）〜デスクトップまで横スクロールなしで収まることを前提にする */
-#scanVideo {
+.card.recovery {
+  border-color: var(--accent);
+  margin-bottom: var(--gap);
+}
+.recovery h2 { overflow-wrap: anywhere; }
+.recovery .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.recovery .btn { flex: 1 1 auto; }
+#pcEditor {
+  width: min(92vw, 400px);
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+  background: var(--card);
+  color: var(--text);
+  padding: var(--pad);
+}
+#pcEditor::backdrop { background: rgb(10 18 35 / 48%); }
+#editHost { overflow-wrap: anywhere; }
+#scanFrame {
+  position: relative;
   width: min(100%, 45vh);
   aspect-ratio: 1;
-  object-fit: cover;
   margin-inline: auto;
   background: #111;
   border-radius: 12px;
+  overflow: hidden;
 }
+#scanFrame::after {
+  content: "";
+  position: absolute;
+  inset: 11%;
+  border: 3px solid white;
+  border-radius: 14px;
+  box-shadow: 0 0 0 100vmax rgb(0 0 0 / 45%);
+  pointer-events: none;
+}
+#scanVideo { width: 100%; height: 100%; display: block; object-fit: cover; }
 :root {
   color-scheme: light dark;
   --bg: #f4f6fa;
