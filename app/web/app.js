@@ -346,6 +346,31 @@
   }
 
   // ---- API ---------------------------------------------------------------------
+  // fetch の失敗だけでは「PC に届かない」と「届いたが ClipBridge が応答を返さない」を区別できない。
+  // 応答の中身を読まない no-cors の要求が通れば、通信経路は生きている。
+  async function reachable(origin) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      await fetch(origin + '/api/health', { cache: 'no-store', mode: 'no-cors', credentials: 'omit', signal: controller.signal });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function noAnswer(name) {
+    return `${name} には届いていますが、ClipBridge が応答を返しません。PC で ClipBridge を起動し直してから、もう一度お試しください。`;
+  }
+
+  async function connectionError(pc) {
+    return new Error(await reachable(pc.origin)
+      ? noAnswer(displayName(pc))
+      : `${displayName(pc)} に接続できません。iPhone の Tailscale がオンか、PC で ClipBridge が起動しているか確認してください。`);
+  }
+
   async function api(path, options = {}, pc = active) {
     if (!pc) throw new Error('PC が選ばれていません');
     const headers = Object.assign({ 'X-Token': pc.token || '' }, options.headers || {});
@@ -354,7 +379,7 @@
       response = await fetch(pc.origin + path, Object.assign({ cache: 'no-store', mode: 'cors' }, options, { headers }));
     } catch {
       setConn('err', 'オフライン', pc);
-      throw new Error(`${displayName(pc)} に接続できません。iPhone の Tailscale がオンか、PC で ClipBridge が起動しているか確認してください。`);
+      throw await connectionError(pc);
     }
     let data = {};
     try { data = await response.json(); } catch { /* 本文なし */ }
@@ -815,9 +840,10 @@
       if (!known && !standalone) showOnboarding(); // 追加した PC 用のショートカット設定を案内する
     } catch (error) {
       if (target !== addTarget) return;
-      els.addMsg.textContent = error instanceof TypeError
-        ? connectionHint()
-        : error.message;
+      const message = !(error instanceof TypeError) ? error.message
+        : await reachable(target.origin) ? noAnswer(target.name) : connectionHint();
+      if (target !== addTarget) return;
+      els.addMsg.textContent = message;
       els.addMsg.className = 'msg error';
       els.addCodeInput.value = '';
       els.addCodeInput.focus();
@@ -1200,7 +1226,7 @@
       });
       xhr.addEventListener('error', () => {
         setConn('err', 'オフライン', pc);
-        reject(new Error(`${displayName(pc)} に接続できません。iPhone の Tailscale がオンか、PC で ClipBridge が起動しているか確認してください。`));
+        connectionError(pc).then(reject);
       });
       xhr.addEventListener('timeout', () => reject(new Error('送信がタイムアウトしました。通信状態を確認してください。')));
       xhr.addEventListener('abort', () => reject(new Error('送信を中止しました。')));

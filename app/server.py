@@ -55,7 +55,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-__version__ = "2.10.0"
+__version__ = "2.10.1"
 APP_NAME = "ClipBridge"
 FROZEN = bool(getattr(sys, "frozen", False))  # PyInstaller でビルドした exe 版か
 ROOT = Path(__file__).resolve().parent
@@ -2246,7 +2246,8 @@ class ClipBridgeApp:
         self._ts_cache: tuple[float, dict | None] = (0.0, None)
         self._ts_status: dict | None = None
         self._ts_serve: dict | None = None
-        self._suffix_cache: tuple[float, str | None] = (0.0, None)
+        # 最後に確認できた tailnet のドメイン。起動直後に CLI が応答しなくても、前回の接続先で判定できる。
+        self._tailnet_suffix = self._suffix_of(self._serve_route.get("dns"))
         self._peers_lock = threading.Lock()
         self._peers_cache: tuple[float, dict | None] = (0.0, None)
         self.probe = probe or probe_clipbridge
@@ -2818,18 +2819,27 @@ class ClipBridgeApp:
             self._ts_cache = (time.monotonic(), summary)
             self._ts_status = status
             self._ts_serve = serve
+            self._tailnet_suffix = self._suffix_of(summary.get("dns_name")) or self._tailnet_suffix
         return summary
 
-    def tailnet_suffix(self) -> str | None:
-        """自分の MagicDNS 名から tailnet のドメイン（例 tail30626c.ts.net）を得る。CORS の許可判定に使う。"""
-        cached_at, cached = self._suffix_cache
-        if cached is not None and time.time() - cached_at < 60:
-            return cached
-        dns = self.tailscale_summary().get("dns_name") or ""
-        suffix = dns.split(".", 1)[1].lower() if "." in dns else None
-        if suffix:
-            self._suffix_cache = (time.time(), suffix)
-        return suffix
+    @staticmethod
+    def _suffix_of(dns: object) -> str | None:
+        """MagicDNS 名から tailnet のドメイン（例 tail30626c.ts.net）を得る。"""
+        return dns.split(".", 1)[1].lower() if isinstance(dns, str) and "." in dns else None
+
+    def in_tailnet(self, host: str) -> bool:
+        """host が自分と同じ tailnet の機器か。CORS の許可判定に使う。
+
+        tailscale コマンドが一時的に失敗・停滞しても、最後に確認できた tailnet で判定する。
+        ここで拒否すると、iPhone には「PC に接続できない」としか見えない。
+        """
+        def matches() -> bool:
+            return bool(self._tailnet_suffix) and host.endswith("." + self._tailnet_suffix)
+
+        if matches():
+            return True
+        self.tailscale_summary()  # 初回、または別の tailnet に切り替えた直後
+        return matches()
 
     def discover_peers(self, force: bool = False) -> dict:
         """同じ tailnet で ClipBridge が動いている他の PC を探す（iPhone 画面の「PC を追加」用）。"""
@@ -3260,9 +3270,7 @@ def make_handler(app: ClipBridgeApp):
             if self._host_matches(origin):
                 return origin
             parsed = urlsplit(origin)
-            suffix = app.tailnet_suffix()
-            host = (parsed.hostname or "").lower()
-            if parsed.scheme == "https" and suffix and host.endswith("." + suffix):
+            if parsed.scheme == "https" and app.in_tailnet((parsed.hostname or "").lower()):
                 return origin
             return None
 
@@ -3289,7 +3297,20 @@ def make_handler(app: ClipBridgeApp):
             fetch_site = self.headers.get("Sec-Fetch-Site")
             return fetch_site in (None, "same-origin", "none")
 
+        def _discard_body(self) -> None:
+            """読まれなかった本文を捨てる。残したまま閉じると接続がリセットされ、401 などの応答が相手に届かないことがある。"""
+            try:
+                remaining = min(int(self.headers.get("Content-Length") or 0), MAX_IMAGE_BYTES)
+                while remaining > 0:
+                    chunk = self.rfile.read(min(remaining, 65536))
+                    if not chunk:
+                        break
+                    remaining -= len(chunk)
+            except (ValueError, OSError):
+                pass
+
         def _read_body(self, limit: int) -> bytes | None:
+            self._body_handled = True
             try:
                 length = int(self.headers.get("Content-Length") or "")
             except ValueError:
@@ -3526,6 +3547,12 @@ def make_handler(app: ClipBridgeApp):
 
         # --- POST ---------------------------------------------------------
         def do_POST(self) -> None:
+            self._body_handled = False
+            self._route_post()
+            if not self._body_handled:
+                self._discard_body()
+
+        def _route_post(self) -> None:
             path = urlsplit(self.path).path
             if path == "/api/pair":
                 return self._pair()

@@ -38,6 +38,10 @@ def check(browser):
             data["connection_proof"] = hmac.digest(key, proof, "sha256").hex()
         if url.path == "/api/clip" and mode == "expired":
             return route.fulfill(status=401, json={"error": "unauthorized"}, headers=headers)
+        if url.path == "/api/pair" and mode in ("refused", "unreachable"):
+            return route.abort()
+        if url.path == "/api/health" and mode == "unreachable":
+            return route.abort()
         if url.path == "/api/pair":
             data = {"token": "new-key", "pc_name": "Desk"}
         route.fulfill(json=data, headers=headers)
@@ -108,6 +112,11 @@ def check(browser):
         assert not page.is_visible("#addForm")
     page.fill("#peerUrlInput", PC + ":8444/")
     page.click("#peerUrlBtn")
+    # 届いているのに応答を読めない場合と、届かない場合で案内を分ける
+    for mode, text in (("refused", "届いていますが"), ("unreachable", "PC に届きません")):
+        page.fill("#addCodeInput", "654321")
+        page.wait_for_function("t => document.querySelector('#addMsg').textContent.includes(t)", arg=text)
+    mode = "offline"
     page.evaluate("""() => {
       const original = window.fetch;
       window.fetch = (url, opts) => {

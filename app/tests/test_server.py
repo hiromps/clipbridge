@@ -894,6 +894,37 @@ def test_parser_accepts_legacy_launcher_options():
 HUB = "https://other-pc.example.ts.net"
 
 
+def test_cors_survives_tailscale_cli_failure(app):
+    preflight = {"method": "OPTIONS", "headers": {"Origin": HUB, "Access-Control-Request-Method": "POST"}}
+    assert request(app.base, "/api/pair", **preflight)[0] == 204
+    # tailscale status が一時的に失敗しても、確認済みの tailnet からの接続は断らない
+    app.fake_tailscale._status = None
+    assert app.tailscale_summary(force=True)["dns_name"] is None
+    assert request(app.base, "/api/pair", **preflight)[0] == 204
+    assert request(app.base, "/api/pair", method="OPTIONS", headers={"Origin": "https://pc.other.ts.net"})[0] == 403
+    # 別の tailnet に切り替えたら、以前の tailnet は許可しない
+    app.fake_tailscale._status = ts_status(dns="pc.other.ts.net")
+    app.tailscale_summary(force=True)
+    assert request(app.base, "/api/pair", method="OPTIONS", headers={"Origin": "https://hub.other.ts.net"})[0] == 204
+    assert request(app.base, "/api/pair", **preflight)[0] == 403
+
+
+def test_cors_uses_saved_route_when_cli_fails_at_startup(tmp_path):
+    (tmp_path / "config.serve.json").write_text(json.dumps({"dns": DNS, "https_port": 443, "local_port": 8787}), encoding="utf-8")
+    application = server.ClipBridgeApp(
+        port=0, config_path=tmp_path / "config.json", clipboard=server.MemoryClipboard(), tailscale=FakeTailscale(status=None),
+    )
+    assert application.in_tailnet("hub.example.ts.net")
+    assert not application.in_tailnet("hub.other.ts.net") and not application.in_tailnet("evilexample.ts.net")
+
+
+def test_rejected_post_still_delivers_the_response(app):
+    # 本文を読まずに閉じると接続がリセットされ、401 が届かないことがあった
+    for _ in range(20):
+        status, headers, _ = request(app.base, "/api/clip", method="POST", token="invalid", data=b"x" * 300_000, headers={"Origin": HUB})
+        assert status == 401 and headers["Access-Control-Allow-Origin"] == HUB
+
+
 def test_cors_allows_only_same_tailnet_origins(app):
     base, token = app.base, app.token
     status, headers, _ = request(base, "/api/clip", token=token, headers={"Origin": HUB})
